@@ -19,10 +19,42 @@ endif
 
 MAKEFLAGS += --no-print-directory
 
-all: __build
 include $(srctree)/scripts/Makefile.include
 include $(srctree)/build/Makefile.include
 include $(srctree)/scripts/Makefile.arch
+
+# The included files declare targets of their own (fixdep), and make would
+# otherwise take the first of them as the goal.
+.DEFAULT_GOAL := all
+
+# External modules: make M=dir [install|clean] builds the modules of a
+# directory outside the tree, as the kernel does for its modules. The
+# configuration of perf-prof is not read: a module needs none of it. The
+# targets are those of build/Makefile.bpf-event, and the file is the same in
+# the source tree and in the build tree of perf-prof-devel.
+#
+#     make M=dir              dir/xxx.bpf.c -> dir/xxx.event.so (bpf:xxx)
+#     make M=dir install      to $(DESTDIR)$(BPF_EVENT_DIR), where perf-prof
+#                             loads them from
+#     make M=dir clean        the build in dir, and its *.event.so in
+#                             $(DESTDIR)$(BPF_EVENT_DIR)
+#
+# fixdep is built only in the source tree. The one of perf-prof-devel is a
+# binary installed by the package, and its directory is not writable.
+ifneq ($(M),)
+ext-module := $(srctree)/build/Makefile.bpf-event
+ext-deps   := $(if $(wildcard $(srctree)/build/fixdep.c),fixdep)
+
+all install clean: $(ext-deps)
+	+$(Q)$(MAKE) -f $(ext-module) $@
+
+else ifeq ($(wildcard $(srctree)/Makefile.config),)
+
+$(error $(srctree) is the build tree of perf-prof-devel: make M=dir [install|clean])
+
+else
+
+all: __build
 
 INCLUDES = \
 -I$(srctree)/lib/perf/include \
@@ -39,6 +71,14 @@ INCLUDES = \
 
 EXTRA_CFLAGS := -O3 -g
 
+# The build is not LTO-compatible: src/sqlite/sqlite3.o is built with flags of
+# its own (src/sqlite/Build), so it is no LTO object while its callers are, and
+# the objects are combined with ld -r. An LTO link (rpmbuild adds -flto) then
+# reports the sqlite3_* functions as undefined. A plain make never sets these
+# flags, so this changes nothing for it.
+CFLAGS   := $(filter-out -flto% -ffat-lto-objects,$(CFLAGS))
+CXXFLAGS := $(filter-out -flto% -ffat-lto-objects,$(CXXFLAGS))
+
 # Append required CFLAGS
 override CFLAGS += $(EXTRA_WARNINGS) $(EXTRA_CFLAGS)
 override CFLAGS += -Werror -Wall -Wno-shadow
@@ -48,7 +88,7 @@ override CXXFLAGS += $(EXTRA_CFLAGS) $(INCLUDES)
 
 export srctree OUTPUT CFLAGS CXXFLAGS V EXTRA_CFLAGS SRCARCH INCLUDES EXTRA_WARNINGS
 
-ifeq ($(filter clean,$(MAKECMDGOALS)),)
+ifeq ($(filter clean devel-uninstall,$(MAKECMDGOALS)),)
 include $(srctree)/Makefile.config
 endif
 
@@ -68,3 +108,18 @@ __build: fixdep
 clean: fixdep-clean
 	+$(bin)
 	$(Q)rm -f $(OUTPUT)FEATURE-DUMP $(OUTPUT).config-detected
+
+# Install the files that building a BPF event module needs, so that it can be
+# built on a machine without the source of perf-prof (perf-prof-devel):
+#     make devel-install DESTDIR=root [DEVEL_DIR=/usr/lib64/perf-prof/build]
+#     make -C $(DEVEL_DIR) M=dir
+# and remove them, with the same DESTDIR and DEVEL_DIR:
+#     make devel-uninstall DESTDIR=root [DEVEL_DIR=/usr/lib64/perf-prof/build]
+.PHONY: devel-install devel-uninstall
+devel-install: fixdep
+	+$(Q)$(MAKE) -f $(srctree)/build/Makefile.devel $@
+
+devel-uninstall:
+	+$(Q)$(MAKE) -f $(srctree)/build/Makefile.devel $@
+
+endif # !M

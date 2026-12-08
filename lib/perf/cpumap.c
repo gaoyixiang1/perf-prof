@@ -78,7 +78,7 @@ static int cmp_int(const void *a, const void *b)
 	return *(const int *)a - *(const int*)b;
 }
 
-static struct perf_cpu_map *cpu_map__trim_new(int nr_cpus, int *tmp_cpus)
+static struct perf_cpu_map *cpu_map__trim_new(int nr_cpus, const int *tmp_cpus)
 {
 	size_t payload_size = nr_cpus * sizeof(int);
 	struct perf_cpu_map *cpus = malloc(sizeof(*cpus) + payload_size);
@@ -99,6 +99,11 @@ static struct perf_cpu_map *cpu_map__trim_new(int nr_cpus, int *tmp_cpus)
 	}
 
 	return cpus;
+}
+
+struct perf_cpu_map *perf_cpu_map__new_array(int nr_cpus, const int *cpus)
+{
+	return cpu_map__trim_new(nr_cpus, cpus);
 }
 
 struct perf_cpu_map *perf_cpu_map__read(FILE *file)

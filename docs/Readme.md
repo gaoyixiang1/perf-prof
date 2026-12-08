@@ -1,6 +1,6 @@
 # 基础框架
 
-![perf-prof框架](images/perf-prof_framework.png)
+![perf-prof框架](images/perf-prof_framework.svg)
 
 
 

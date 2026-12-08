@@ -9,7 +9,7 @@
 
 虽然比perf更灵活，但不能替代perf。perf灵活的符号处理，支持大量的event，支持很多硬件PMU特性。
 
-![perf-prof框架](docs/images/perf-prof_framework.png)
+![perf-prof框架](docs/images/perf-prof_framework.svg)
 
 
 

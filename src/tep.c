@@ -1951,6 +1951,7 @@ struct perf_evsel *tp_evsel_new(struct tp *tp, struct perf_event_attr *tmpl)
 
     if (tp_is_bpf(tp)) {
         struct bpf_event_scope scope;
+        int cpu_list[perf_cpu_map__nr(tp->cpus ? : tp->dev->cpus)];
         int tgids[perf_thread_map__nr(tp->dev->threads)];
         struct env *env = tp->dev->env;
         static bool warned = false;
@@ -1968,7 +1969,7 @@ struct perf_evsel *tp_evsel_new(struct tp *tp, struct perf_event_attr *tmpl)
         }
 
         // tp->cpus is in the scope: the evsel has the cpus of the instance.
-        if (tp_bpf_scope(tp->dev, tp->cpus, &scope, tgids) < 0)
+        if (tp_bpf_scope(tp->dev, tp->cpus, &scope, cpu_list, tgids) < 0)
             return NULL;
         tp->bpf = bpf_event_new(tp->bpf_src, &scope, attr);
         evsel = tp->bpf ? bpf_event_evsel(tp->bpf) : NULL;
@@ -2089,9 +2090,10 @@ int tp_bpf_start(struct tp *tp)
     return err;
 }
 
-int tp_bpf_scope(struct prof_dev *dev, struct perf_cpu_map *cpus, struct bpf_event_scope *scope, int *tgids)
+int tp_bpf_scope(struct prof_dev *dev, struct perf_cpu_map *cpus, struct bpf_event_scope *scope,
+                 int *cpu_list, int *tgids)
 {
-    int idx, tid, tgid, i, n = 0;
+    int idx, cpu, tid, tgid, i, n = 0;
 
     if (dev->env->cgroups) {
         fprintf(stderr, "bpf events: --cgroups is not supported\n");
@@ -2099,8 +2101,11 @@ int tp_bpf_scope(struct prof_dev *dev, struct perf_cpu_map *cpus, struct bpf_eve
     }
     if (prof_dev_oncpu(dev)) {
         memset(scope, 0, sizeof(*scope));
+        perf_cpu_map__for_each_cpu(cpu, idx, cpus ? : dev->cpus)
+            cpu_list[n++] = cpu;
         scope->type = BPF_EVENT_SCOPE_CPU;
-        scope->cpus = cpus ? : dev->cpus;
+        scope->cpus = cpu_list;
+        scope->nr_cpus = n;
         return 0;
     }
 

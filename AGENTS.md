@@ -217,7 +217,10 @@ BPF 程序生成的事件也能做**内核态**过滤：用户给的表达式被
 改分析器/事件语法/选项时，同步修改文档。
 
 - **`profilers/`**：每个分析器一份 `.md`（`profile` / `top` / `multi-trace` / `task-state` / `kmemleak` / `blktrace` / `kvm-exit` / `oncpu` / `python` / `sql` / `trace` 等），配 `template.md` 供新增分析器套用。
-- **`images/`**：文档配图（`multi-trace-*.png`、`perf-prof_framework.png`）
+- **`images/`**：文档配图（`multi-trace-*.png`、`perf-prof_framework.svg`）
+- **`images/make_framework.py`**：生成 `perf-prof_framework.svg` 的脚本。框架、事件源、
+  内核过滤、BPF 事件模块、分析器分组有变化时，改脚本里的 `framework_svg()` 再重新生成，
+  **不要手改 SVG**。用法：`./make_framework.py`（输出到同目录）或 `./make_framework.py OUTDIR`。
 - **`plans/`**：设计计划稿，如 `2026-07-01-kprobe-uprobe-format-redesign.md`
 - 站点资产：`index.html` / `style.css` / `.nojekyll`
 - 权威文档：`perf-prof User Guide.pdf`
@@ -501,6 +504,13 @@ perf-prof 使用内核的功能（perf_event、tracepoint、ptrace、eBPF……�
   - `docs/profilers/*.md` 里所有涉及该语法的示例
   - `skills/perf-prof/SKILL.md` 及 `skills/perf-prof/references/profilers/*.md`
 - 拆过一次范围就要习惯性检查 `skills/`——它容易被忘掉。
+- **站点和框架图一起更新**：`docs/index.html`（含 BPF 事件源、分析器清单、按症状查找等区块）
+  与 `docs/images/perf-prof_framework.svg` 讲的是同一套能力。
+  - 新增/删除分析器、修改事件源或内核过滤层、BPF 事件源或模块的用法有变化时，两处都要改：
+    网页改对应的列表与说明，框架图改 `docs/images/make_framework.py` 后重新生成。
+  - 只改网页、图还停在旧能力（或反过来），比两处都旧更糟——读者会以为其中一处是准的。
+  - 站点样式在 `docs/style.css`，logo 是 `docs/perf-prof-logo.svg`；英文文案与中文同段并列，
+    改一处要改另一处。
 
 ### AI 协作提交标签政策
 
@@ -521,6 +531,8 @@ Signed-off-by: 你的姓名 <邮箱>
    - 若涉及构建时配置，同步 `build/` 与 `Makefile.config`
    - **控制粒度**：一个大的实现拆成多个小提交，每个只做一件事（如先抽取公共模块、再迁移使用者、
      最后加新功能），并且各自可编译、行为正确，便于 review 与 bisect
+   - **能独立使用的改动单独提交**：给 `lib/` 或公共模块加的新接口，不依赖本次功能、别处也能直接用，
+     就单独成一个提交，放在使用它的提交之前
 
 2. **测试提交** — `tests/**` 独立成一个 commit：
    - 新增 `tests/test_*.py`
@@ -531,6 +543,8 @@ Signed-off-by: 你的姓名 <邮箱>
    - `README.md`、`README_CN.md`
    - `docs/**`（`main_options.md`、`profilers/*.md`、设计文档等）
    - `skills/perf-prof/**`（SKILL.md、`references/profilers/*.md`、`references/tools.md`）
+   - **一次改动的文档合并成一个提交**，不按文件拆（`modules.md`、教程、plan 的差异记录都在同一个提交里）；
+     源码拆得再细，文档也只跟一个
 
 4. **tools/ 提交** — `tools/` 下每个独立工具的源码、文档、配套脚本作为一个整体一起提交，不按上面三类拆分：
    - 例如 `tools/func_latency.sh` + `tools/func_latency.py` + `tools/func_latency_design.md` 合为一个 commit
