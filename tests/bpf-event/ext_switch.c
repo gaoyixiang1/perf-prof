@@ -7,6 +7,21 @@
 #include <stdint.h>
 #include <bpf_event.h>
 #include "ext_switch.h"
+#include "ext_switch.skel.h"
+
+static int ext_switch_prepare(void *s, const struct bpf_event_scope *scope)
+{
+    struct ext_switch_bpf *obj = s;
+    int i;
+
+    if (scope->type == BPF_EVENT_SCOPE_CPU) {
+        for (i = 0; i < scope->nr_cpus; i++)
+            obj->bss->work_cpus[scope->cpus[i]] = 1;
+        return 0;
+    }
+
+    return 0;
+}
 
 static void ext_switch_print(const void *data, int size)
 {
@@ -17,6 +32,7 @@ static void ext_switch_print(const void *data, int size)
 }
 
 static const struct bpf_event_ops ext_switch_ops = {
+    .prepare = ext_switch_prepare,
     .print = ext_switch_print,
 };
 BPF_EVENT_OPS(ext_switch, &ext_switch_ops);

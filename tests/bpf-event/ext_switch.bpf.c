@@ -25,11 +25,19 @@ struct {
 
 DEFINE_EXPR_FILTER(struct ext_switch_event)
 
+#define MAX_CPUS 1024
+unsigned char work_cpus[MAX_CPUS] = {0};
+
 SEC("raw_tp/sched_switch")
 int BPF_PROG(sched_switch, bool preempt, struct task_struct *prev, struct task_struct *next)
 {
     struct ext_switch_event *e;
     u32 zero = 0;
+    u64 cpu = bpf_get_smp_processor_id();
+
+    barrier_var(cpu);
+    if (cpu >= MAX_CPUS || !work_cpus[cpu])
+        return 0;
 
     e = bpf_map_lookup_elem(&event, &zero);
     if (!e)
