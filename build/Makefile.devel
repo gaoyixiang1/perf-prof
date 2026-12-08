@@ -22,8 +22,13 @@
 # make rules. The kernel UAPI headers a module includes come from the
 # kernel-headers package of the system.
 #
+#     make devel-uninstall DESTDIR=root [DEVEL_DIR=/usr/lib64/perf-prof/build]
+#
+# removes them: the whole $(DEVEL_DIR), which devel-install creates anew and
+# fills with nothing else. It needs no build of perf-prof.
+#
 
-PHONY := devel-install
+PHONY := devel-install devel-uninstall
 devel-install:
 
 ifeq ($(V),1)
@@ -32,13 +37,21 @@ else
   Q=@
 endif
 
+DEVEL_DIR ?= /usr/lib64/perf-prof/build
+dest := $(DESTDIR)$(DEVEL_DIR)
+
+# Both targets begin with rm -rf $(dest): an empty DEVEL_DIR would remove
+# DESTDIR, or /, as a whole.
+ifeq ($(filter-out /,$(patsubst %/,%,$(strip $(DEVEL_DIR)))),)
+  $(error DEVEL_DIR '$(DEVEL_DIR)' is not a directory of its own)
+endif
+
+ifneq ($(filter devel-install,$(MAKECMDGOALS)),)
 -include $(OUTPUT).config-detected
 ifneq ($(CONFIG_LIBBPF),y)
   $(error perf-prof is built without BPF (no kernel BTF, or not built yet): no BPF event module can be built)
 endif
-
-DEVEL_DIR ?= /usr/lib64/perf-prof/build
-dest := $(DESTDIR)$(DEVEL_DIR)
+endif
 
 # The rules of the build, as the top Makefile includes them.
 rules := Makefile scripts/Makefile.include scripts/Makefile.arch \
@@ -67,6 +80,10 @@ devel-install: $(addprefix $(srctree)/,$(libbpf-gen) build/fixdep)
 	@echo '  INSTALL $(dest)'
 	$(Q)rm -rf $(dest) && mkdir -p $(dest)
 	$(Q)cd $(srctree) && cp --parents -t $(dest) $(files)
+
+devel-uninstall:
+	@echo '  UNINSTALL $(dest)'
+	$(Q)rm -rf $(dest)
 
 PHONY += FORCE
 .PHONY: $(PHONY)

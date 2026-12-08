@@ -88,7 +88,7 @@ override CXXFLAGS += $(EXTRA_CFLAGS) $(INCLUDES)
 
 export srctree OUTPUT CFLAGS CXXFLAGS V EXTRA_CFLAGS SRCARCH INCLUDES EXTRA_WARNINGS
 
-ifeq ($(filter clean,$(MAKECMDGOALS)),)
+ifeq ($(filter clean devel-uninstall,$(MAKECMDGOALS)),)
 include $(srctree)/Makefile.config
 endif
 
@@ -113,8 +113,13 @@ clean: fixdep-clean
 # built on a machine without the source of perf-prof (perf-prof-devel):
 #     make devel-install DESTDIR=root [DEVEL_DIR=/usr/lib64/perf-prof/build]
 #     make -C $(DEVEL_DIR) M=dir
-.PHONY: devel-install
+# and remove them, with the same DESTDIR and DEVEL_DIR:
+#     make devel-uninstall DESTDIR=root [DEVEL_DIR=/usr/lib64/perf-prof/build]
+.PHONY: devel-install devel-uninstall
 devel-install: fixdep
+	+$(Q)$(MAKE) -f $(srctree)/build/Makefile.devel $@
+
+devel-uninstall:
 	+$(Q)$(MAKE) -f $(srctree)/build/Makefile.devel $@
 
 endif # !M
