@@ -149,7 +149,7 @@ make PYTHON=python/bin/python3
 
 ## 分析器
 
-![perf-prof框架](docs/images/perf-prof_framework.png)
+![perf-prof框架](docs/images/perf-prof_framework.svg)
 
 perf-prof 提供 30+ 专用分析器，按类别组织：
 

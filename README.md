@@ -141,7 +141,7 @@ The `PYTHON=` option automatically detects the standalone Python prefix, sets `P
 
 ## Profilers
 
-![perf-prof框架](docs/images/perf-prof_framework.png)
+![perf-prof框架](docs/images/perf-prof_framework.svg)
 
 perf-prof provides 30+ specialized profilers organized by category:
 
