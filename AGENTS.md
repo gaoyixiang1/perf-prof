@@ -521,6 +521,8 @@ Signed-off-by: 你的姓名 <邮箱>
    - 若涉及构建时配置，同步 `build/` 与 `Makefile.config`
    - **控制粒度**：一个大的实现拆成多个小提交，每个只做一件事（如先抽取公共模块、再迁移使用者、
      最后加新功能），并且各自可编译、行为正确，便于 review 与 bisect
+   - **能独立使用的改动单独提交**：给 `lib/` 或公共模块加的新接口，不依赖本次功能、别处也能直接用，
+     就单独成一个提交，放在使用它的提交之前
 
 2. **测试提交** — `tests/**` 独立成一个 commit：
    - 新增 `tests/test_*.py`
@@ -531,6 +533,8 @@ Signed-off-by: 你的姓名 <邮箱>
    - `README.md`、`README_CN.md`
    - `docs/**`（`main_options.md`、`profilers/*.md`、设计文档等）
    - `skills/perf-prof/**`（SKILL.md、`references/profilers/*.md`、`references/tools.md`）
+   - **一次改动的文档合并成一个提交**，不按文件拆（`modules.md`、教程、plan 的差异记录都在同一个提交里）；
+     源码拆得再细，文档也只跟一个
 
 4. **tools/ 提交** — `tools/` 下每个独立工具的源码、文档、配套脚本作为一个整体一起提交，不按上面三类拆分：
    - 例如 `tools/func_latency.sh` + `tools/func_latency.py` + `tools/func_latency_design.md` 合为一个 commit
