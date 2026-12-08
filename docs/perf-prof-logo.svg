@@ -1,24 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256">
-  <!-- 金黄色六边形背景 -->
-  <polygon points="32,4 55.3,17.5 55.3,46.5 32,60 8.7,46.5 8.7,17.5" fill="#E8A735"/>
-
-  <!-- 白色圆角横条，按2.png样式 -->
-  <g fill="#ffffff">
-    <!-- 第1行：宽20 居中 -->
-    <rect x="22" y="18" width="20" height="4" rx="2"/>
-
-    <!-- 第2行：宽30，断开偏左 -->
-    <rect x="17" y="24.5" width="10" height="4" rx="2"/>
-    <rect x="30" y="24.5" width="17" height="4" rx="2"/>
-
-    <!-- 第3行：宽36 -->
-    <rect x="14" y="31" width="36" height="4" rx="2"/>
-
-    <!-- 第4行：宽30，断开 -->
-    <rect x="17" y="37.5" width="17" height="4" rx="2"/>
-    <rect x="37" y="37.5" width="10" height="4" rx="2"/>
-
-    <!-- 第5行：宽20 居中 -->
-    <rect x="22" y="44" width="20" height="4" rx="2"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-label="perf-prof">
+<defs>
+  <linearGradient id="pp-s" x1="8" y1="0" x2="57" y2="0" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#3b82f6"/><stop offset="1" stop-color="#8b5cf6"/>
+  </linearGradient>
+  <linearGradient id="pp-f" x1="0" y1="17" x2="0" y2="52" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#22d3ee" stop-opacity=".35"/><stop offset="1" stop-color="#3b82f6" stop-opacity="0"/>
+  </linearGradient>
+</defs>
+<rect width="64" height="64" rx="15" fill="#0f172a"/>
+<rect x=".75" y=".75" width="62.5" height="62.5" rx="14.3" fill="none" stroke="#2c3e60" stroke-width="1.5"/>
+<path d="M14 12v38M25 12v38M36.5 12v38M48 12v38" stroke="#2c3e60" stroke-width=".8" opacity=".6"/>
+<path d="M8 50.5H57" stroke="#2c3e60" stroke-width="1.2" stroke-linecap="round"/>
+<path d="M8 44 H16 L21 36 L26 44 H31 L36.5 17 L42 44 H49 L53 39 L57 44 V50.5 H8 Z" fill="url(#pp-f)"/>
+<path d="M8 44 H16 L21 36 L26 44 H31 L36.5 17 L42 44 H49 L53 39 L57 44" fill="none" stroke="url(#pp-s)" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="36.5" cy="17" r="7" fill="#22d3ee" opacity=".2"/>
+<circle cx="36.5" cy="17" r="3.4" fill="#ecfeff" stroke="#22d3ee" stroke-width="1.6"/>
 </svg>
