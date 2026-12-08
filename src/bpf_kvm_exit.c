@@ -100,11 +100,11 @@ static int kvm_exit_select_prog(struct kvm_exit_bpf *obj)
 static int kvm_exit_prepare(void *s, const struct bpf_event_scope *scope)
 {
     struct kvm_exit_bpf *obj = s;
-    int cpu, ins, i;
+    int i;
 
     if (scope->type == BPF_EVENT_SCOPE_CPU) {
-        perf_cpu_map__for_each_cpu(cpu, ins, scope->cpus)
-            obj->bss->work_cpus[cpu] = 1;
+        for (i = 0; i < scope->nr_cpus; i++)
+            obj->bss->work_cpus[scope->cpus[i]] = 1;
         for (i = 0; i < ARRAY_SIZE(obj->bss->percpu_event); i++)
             EXIT_TIME(&obj->bss->percpu_event[i]) = INT64_MAX;
 
@@ -247,6 +247,7 @@ static int bpf_kvm_exit_init(struct prof_dev *dev)
         .wakeup_watermark = (dev->pages << 12) / 3,
     };
     struct bpf_event_scope scope;
+    int cpu_list[perf_cpu_map__nr(dev->cpus)];
     int tgids[perf_thread_map__nr(dev->threads)];
     struct perf_thread_map *tgidmap = NULL;
     struct prof_dev *tgiddev = NULL;
@@ -256,7 +257,7 @@ static int bpf_kvm_exit_init(struct prof_dev *dev)
         return -1;
     ctx = dev->private;
 
-    if (tp_bpf_scope(dev, NULL, &scope, tgids) < 0)
+    if (tp_bpf_scope(dev, NULL, &scope, cpu_list, tgids) < 0)
         goto failed;
     err = kvm_exit_prepare(ctx->obj, &scope);
     if (err < 0) {

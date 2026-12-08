@@ -295,10 +295,12 @@ int tp_list_apply_filter(struct prof_dev *dev, struct tp_list *tp_list);
 int tp_bpf_start(struct tp *tp);
 /*
  * What a BPF event of @dev traces: the cpus (@cpus, or the dev's) when bound
- * to cpus, else the processes of the dev's threads, put in @tgids, which has
- * room for one per thread. -EOPNOTSUPP for cgroups.
+ * to cpus, put in @cpu_list, which has room for one per cpu; else the
+ * processes of the dev's threads, put in @tgids, which has room for one per
+ * thread. -EOPNOTSUPP for cgroups.
  */
-int tp_bpf_scope(struct prof_dev *dev, struct perf_cpu_map *cpus, struct bpf_event_scope *scope, int *tgids);
+int tp_bpf_scope(struct prof_dev *dev, struct perf_cpu_map *cpus, struct bpf_event_scope *scope,
+                 int *cpu_list, int *tgids);
 long tp_list_ftrace_filter(struct prof_dev *dev, struct tp_list *tp_list,
                            union perf_event *event, struct expr_global *global);
 

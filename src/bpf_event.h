@@ -36,7 +36,6 @@
 struct bpf_object;
 struct perf_evsel;
 struct perf_event_attr;
-struct perf_cpu_map;
 struct global_var_declare;
 struct bpf_event_source;    /* a registered source, lives for the whole process */
 struct bpf_event;           /* an instance: a BPF_OUTPUT evsel and, once started, a loaded BPF object */
@@ -67,7 +66,8 @@ enum bpf_event_scope_type {
 };
 struct bpf_event_scope {
     enum bpf_event_scope_type type;
-    struct perf_cpu_map *cpus;          /* SCOPE_CPU */
+    const int *cpus;                    /* SCOPE_CPU: distinct cpus, nr_cpus >= 1 */
+    int nr_cpus;
     const int *tgids;                   /* SCOPE_PROCESS: distinct tgids, nr_tgids >= 1 */
     int nr_tgids;
 };

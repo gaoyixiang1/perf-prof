@@ -92,7 +92,7 @@ struct bpf_event_module {
 
 struct bpf_event {
     struct bpf_event_source *src;
-    struct bpf_event_scope scope;       /* own copy: cpus referenced, tgids copied */
+    struct bpf_event_scope scope;       /* own copy: cpus and tgids copied */
     struct perf_evsel *evsel;           /* not owned, see bpf_event_new() */
     void *s;                            /* the skeleton, once started */
 };
@@ -653,7 +653,13 @@ struct bpf_event *bpf_event_new(struct bpf_event_source *src, const struct bpf_e
         return NULL;
     ev->src = src;
     ev->scope.type = scope->type;
-    if (scope->type == BPF_EVENT_SCOPE_PROCESS) {
+    if (scope->type == BPF_EVENT_SCOPE_CPU) {
+        ev->scope.cpus = malloc(scope->nr_cpus * sizeof(*scope->cpus));
+        if (!ev->scope.cpus)
+            goto failed;
+        memcpy((int *)ev->scope.cpus, scope->cpus, scope->nr_cpus * sizeof(*scope->cpus));
+        ev->scope.nr_cpus = scope->nr_cpus;
+    } else {
         ev->scope.tgids = malloc(scope->nr_tgids * sizeof(*scope->tgids));
         if (!ev->scope.tgids)
             goto failed;
@@ -682,7 +688,8 @@ struct bpf_event *bpf_event_new(struct bpf_event_source *src, const struct bpf_e
      * cpu an event may happen on: the traced ones, or all of them when tracing
      * processes, which run anywhere. Events on other cpus are lost.
      */
-    cpus = scope->type == BPF_EVENT_SCOPE_CPU ? perf_cpu_map__get(scope->cpus) : perf_cpu_map__new(NULL);
+    cpus = scope->type == BPF_EVENT_SCOPE_CPU ? perf_cpu_map__new_array(scope->nr_cpus, scope->cpus) :
+                                                perf_cpu_map__new(NULL);
     threads = perf_thread_map__new_dummy();
     if (!cpus || !threads)
         goto failed;
@@ -691,16 +698,14 @@ struct bpf_event *bpf_event_new(struct bpf_event_source *src, const struct bpf_e
         goto failed;
     perf_evsel__set_own_cpus(ev->evsel, cpus);
     perf_evsel__set_own_threads(ev->evsel, threads);
-    if (scope->type == BPF_EVENT_SCOPE_CPU)
-        ev->scope.cpus = cpus;
-    else
-        perf_cpu_map__put(cpus);
+    perf_cpu_map__put(cpus);
     perf_thread_map__put(threads);
     return ev;
 
 failed:
     perf_cpu_map__put(cpus);
     perf_thread_map__put(threads);
+    free((int *)ev->scope.cpus);
     free((int *)ev->scope.tgids);
     free(ev);
     return NULL;
@@ -868,7 +873,7 @@ void bpf_event_free(struct bpf_event *ev)
         return;
     if (ev->s)
         ev->src->skel->destroy(ev->s);
-    perf_cpu_map__put(ev->scope.cpus);
+    free((int *)ev->scope.cpus);
     free((int *)ev->scope.tgids);
     free(ev);
 }
