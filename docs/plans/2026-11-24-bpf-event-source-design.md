@@ -764,6 +764,7 @@ K16 在 v3.10 与 v7.3-rc1 上核实。实现时写 `Kernel constraint:` 注释�
 | kvm_exit 源 | 只有 prepare | 加 `ops->print`，格式同 `bpf_kvm_exit_print_event()`（退出原因按名字） | 用户要求 |
 | `tp_print_event()` 占位 | 4 个空格 | `....`（用户 review） | 表示该列为空 |
 | 多进程 | kvm_exit 分析器只取第一个线程的 tgid | 分析器与事件源共用 prepare，多个进程一并拒绝 | 准则 8，一份配置 |
+| `bpf_event_scope.cpus` | `struct perf_cpu_map *` | `const int *cpus` + `nr_cpus`，与 tgids 同构；`tp_bpf_scope()` 填进调用者给的数组，`bpf_event_new()` 用 `perf_cpu_map__new_array()` 建 evsel 的 cpus | 外部模块只含 `bpf_event.h`，不链接 libperf、devel 包也不装其头文件，prepare 里无法遍历 `perf_cpu_map` |
 
 ## 14 第 2 期 F1：python / sql 按字段访问 BPF 事件
 

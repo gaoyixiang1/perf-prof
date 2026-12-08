@@ -267,7 +267,8 @@ perf-prof 的分析器建立在一组公共模块上：事件的打开与分发�
     （自己用 umask 002 编的可以，组里有别人的不行）。模块不卸载。
   - **只能采样**：计数模式（stat、hrcount、hrtimer 的 `sample_period == 0`）被拒绝；BPF 输出的 period 恒为 0。
   - **每个实例自己 open 一份 skeleton**：libbpf 不允许同一个 object 再次 load，过滤器与 prepare 又会改 object，不能共用。
-  - **scope**：`-C` 为 cpu scope，`-p/-t` 为进程 scope（`tp_bpf_scope()` 给出去重后的 tgid 列表），要求源有 `ops->prepare`；
+  - **scope**：`-C` 为 cpu scope，`-p/-t` 为进程 scope（`tp_bpf_scope()` 给出 cpu 列表或去重后的 tgid 列表，都是 int 数组，
+    `bpf_event.h` 不引用 libperf，外部模块也能用），进程 scope 要求源有 `ops->prepare`；
     多个进程时源自行决定（现有两个源都拒绝）。`--cgroups` 被拒绝，`--exclude-*` 提示不生效（BPF 程序对所有任务运行）。
   - **启动顺序**：`prof_dev_bpf_start()` 在 `perf_evlist__open()` 之后、`prof->filter()` 之前，此时才 load 并把 fd 放进 map；
     用户态过滤器先编译，BPF 后端失败（如旧内核的有符号除法）时事件不带内核过滤器重新启动，并退到用户态过滤（`tp->ftrace_filter`）。

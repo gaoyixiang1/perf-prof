@@ -151,6 +151,7 @@ BPF 事件源必须遵守下面几条，不遵守的在编译期或 `help` 时�
 - `s` 是 skeleton（`struct wakeup_bpf *`），`xxx.skel.h` 由构建自动生成，只用结构体类型，所以用 `#pragma GCC diagnostic` 压掉未使用函数的警告；skeleton 本身由模板 `wakeup.event.o` 打开。
 - 同名约束：`BPF_EVENT_OPS(wakeup, ...)` 的名字必须是**本模块**里某个源的名字，不会绑定到别的模块或内置源的名字上；绑不上会报 `BPF_EVENT_OPS(x) names no source of <path>`。
 - `scope->tgids` 已去重。一个进程能放进 rodata；多个进程要用 map，自己实现，不支持时返回 `-EOPNOTSUPP`。
+- `-C` 给出的 cpu 在 `scope->cpus[0 .. nr_cpus)`，是去重的 int 数组，模块不需要 libperf。源只想在这些 cpu 上干活时自己记下来，例如 `tests/bpf-event/ext_switch.c` 把它们写进 `.bss` 的 `work_cpus[]`，BPF 程序按 `bpf_get_smp_processor_id()` 查表跳过其他 cpu。
 - 若需要自定义打印（例如 `tests/bpf-event/ext_switch.c`，`perf-prof-devel` 也会装到文档目录作范例），实现 `print` 并挂到 `ops` 上即可（事件头部的时间戳、进程、CPU 已由调用方打好，`print` 只打字段并以 `\n` 结尾）：
 
 ```c
