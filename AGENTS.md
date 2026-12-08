@@ -217,7 +217,10 @@ BPF 程序生成的事件也能做**内核态**过滤：用户给的表达式被
 改分析器/事件语法/选项时，同步修改文档。
 
 - **`profilers/`**：每个分析器一份 `.md`（`profile` / `top` / `multi-trace` / `task-state` / `kmemleak` / `blktrace` / `kvm-exit` / `oncpu` / `python` / `sql` / `trace` 等），配 `template.md` 供新增分析器套用。
-- **`images/`**：文档配图（`multi-trace-*.png`、`perf-prof_framework.png`）
+- **`images/`**：文档配图（`multi-trace-*.png`、`perf-prof_framework.svg`）
+- **`images/make_framework.py`**：生成 `perf-prof_framework.svg` 的脚本。框架、事件源、
+  内核过滤、BPF 事件模块、分析器分组有变化时，改脚本里的 `framework_svg()` 再重新生成，
+  **不要手改 SVG**。用法：`./make_framework.py`（输出到同目录）或 `./make_framework.py OUTDIR`。
 - **`plans/`**：设计计划稿，如 `2026-07-01-kprobe-uprobe-format-redesign.md`
 - 站点资产：`index.html` / `style.css` / `.nojekyll`
 - 权威文档：`perf-prof User Guide.pdf`
@@ -501,6 +504,13 @@ perf-prof 使用内核的功能（perf_event、tracepoint、ptrace、eBPF……�
   - `docs/profilers/*.md` 里所有涉及该语法的示例
   - `skills/perf-prof/SKILL.md` 及 `skills/perf-prof/references/profilers/*.md`
 - 拆过一次范围就要习惯性检查 `skills/`——它容易被忘掉。
+- **站点和框架图一起更新**：`docs/index.html`（含 BPF 事件源、分析器清单、按症状查找等区块）
+  与 `docs/images/perf-prof_framework.svg` 讲的是同一套能力。
+  - 新增/删除分析器、修改事件源或内核过滤层、BPF 事件源或模块的用法有变化时，两处都要改：
+    网页改对应的列表与说明，框架图改 `docs/images/make_framework.py` 后重新生成。
+  - 只改网页、图还停在旧能力（或反过来），比两处都旧更糟——读者会以为其中一处是准的。
+  - 站点样式在 `docs/style.css`，logo 是 `docs/perf-prof-logo.svg`；英文文案与中文同段并列，
+    改一处要改另一处。
 
 ### AI 协作提交标签政策
 
