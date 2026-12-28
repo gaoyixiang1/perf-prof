@@ -14,6 +14,16 @@
 %define has_btf %(test -f /sys/kernel/btf/vmlinux && echo 1 || echo 0)
 %define has_tcmalloc %(test -f /usr/include/gperftools/tcmalloc.h && echo 1 || echo 0)
 
+# The BPF event ABI (src/bpf_event.h, BPF_EVENT_ABI), provided as the
+# bpf-event-abi capability for external rpm packages to require. Read from the
+# source tree when building in one, else from the release tarball.
+%global bpf_event_abi %( { cat src/bpf_event.h ../src/bpf_event.h %{_builddir}/perf-prof-%{version}/src/bpf_event.h 2>/dev/null || tar -xzOf %{_sourcedir}/%{tag}.tar.gz --wildcards '*/src/bpf_event.h' 2>/dev/null; } | awk '/^#define[[:space:]]+BPF_EVENT_ABI[[:space:]]+[0-9]+/{print $3; exit}')
+%if %{has_btf}
+%if 0%{?bpf_event_abi} == 0
+%error cannot read BPF_EVENT_ABI from src/bpf_event.h: set tag or build from the source tree
+%endif
+%endif
+
 %undefine _disable_source_fetch
 %define debug_package %{nil}
 
@@ -67,6 +77,7 @@ BuildRequires:  python3-devel
 %if %{has_btf}
 BuildRequires:  llvm, clang
 BuildRequires:  bpftool
+Provides:       bpf-event-abi = %{bpf_event_abi}
 %endif
 
 # source files
@@ -120,15 +131,19 @@ strip -g %{name}
 
 %install
 rm -rf %{buildroot}
-mkdir -p %{buildroot}/usr/bin/ %{buildroot}%{PLUGINS_DIR} %{buildroot}/etc/bash_completion.d/ %{buildroot}/usr/share/doc/%{name}
-# BPF event modules (*.event.so, make M=dir install) are loaded from here.
-mkdir -p %{buildroot}%{LIB_DIR}/bpf-events
-install -m 0755 -o root -g root %{name} %{buildroot}/usr/bin/
-install -m 0755 -o root -g root flamegraph.pl %{buildroot}/usr/bin/
-install -m 0755 -o root -g root trace2heatmap.pl %{buildroot}/usr/bin/
-install -m 0755 -o root -g root lib/traceevent/plugins/*.so %{buildroot}%{PLUGINS_DIR}
-cp packages/%{name} %{buildroot}/etc/bash_completion.d/
-cp 'docs/perf-prof User Guide.pdf' %{buildroot}/usr/share/doc/%{name}
+# The binary with flamegraph.pl and trace2heatmap.pl, the traceevent plugins,
+# the directory the BPF event modules (*.event.so, make M=dir install) are
+# loaded from, the standalone tools (tools/), the bash completion and the user
+# guide (build/Makefile.install). The tools keep the executable bits from git:
+# analysis scripts are 0755 with a `#!/usr/bin/env -S perf-prof python ...`
+# shebang (exempted from brp-mangle-shebangs above), while modules loaded by
+# those scripts (e.g. func_latency.py, imported by func_latency.sh from the
+# same dir) are 0644.
+%if %{standalone}
+make PYTHON=%{_builddir}/python/bin/python3 PYTHON_HOME=%{PYTHON_DIR} install DESTDIR=%{buildroot}
+%else
+make install DESTDIR=%{buildroot}
+%endif
 
 %if %{has_btf}
 # The build tree of the BPF event modules: the rules (the Makefile of this
@@ -142,15 +157,6 @@ mkdir -p %{buildroot}%{_docdir}/%{name}-devel/examples
 cp tests/bpf-event/ext_switch.bpf.c tests/bpf-event/ext_switch.c tests/bpf-event/ext_switch.h \
    %{buildroot}%{_docdir}/%{name}-devel/examples/
 %endif
-
-# Install the standalone analysis tools (see tools/). The release tarball only
-# contains git-tracked files, so install everything under tools/ except the
-# design docs (*.md). Executable bits are preserved from git: analysis scripts
-# are 0755 with a `#!/usr/bin/env -S perf-prof python ...` shebang (exempted
-# from brp-mangle-shebangs above), while modules loaded by those scripts
-# (e.g. func_latency.py, imported by func_latency.sh from the same dir) are 0644.
-mkdir -p %{buildroot}%{TOOLS_DIR}
-find tools -maxdepth 1 -type f ! -name '*.md' -exec cp -a {} %{buildroot}%{TOOLS_DIR}/ \;
 
 %if %{standalone}
 # Install python-build-standalone runtime

@@ -23,13 +23,13 @@ BPF 程序里预留了一个 `expr_filter()` 占位符（默认恒返回 1，即
 面向的读者是要**给新的 BPF 程序加过滤能力**、或要**改动表达式后端**的人。表达式语法本身见
 [expr.md](expr.md)。
 
-> **本文的示例全部以 `src/bpf-skel/kvm_exit.bpf.c`（`bpf:kvm_exit` 分析器）为例**，它是目前
+> **本文的示例全部以 `src/bpf-skel/kvm_exit.bpf.c`（`bpf_kvm_exit` 分析器）为例**，它是目前
 > 唯一接入这套机制的 BPF 程序，事件结构体是 `src/bpf-skel/kvm_exit.h` 里的
 > `struct kvm_vcpu_event`。文中出现的字段名（`exit_reason`、`exit_latency`、`offcpu_wait` 等）
 > 和字段偏移都来自它；换成别的 BPF 程序时，字段由该程序自己的事件结构体决定——机制本身
 > 与事件结构体无关，布局是运行时从 BTF 读出来的（见 5.3）。
 >
-> 第七节的 VM 指令与 eBPF 指令清单，均为 `perf-prof bpf:kvm_exit --filter '...' -v` 的实际
+> 第七节的 VM 指令与 eBPF 指令清单，均为 `perf-prof bpf_kvm_exit --filter '...' -v` 的实际
 > 输出，非手工构造。
 
 ## 一、为什么需要这一层
@@ -93,8 +93,9 @@ BPF 程序把事件 `bpf_perf_event_output()` 出来，想缩小范围只能改 
       bpf_object__load() ─── libbpf 把 subprog 复制进各调用点 ──┼──► verifier
                                                               │       │
                                                               │       ▼
-                                                              │  if (expr_filter(event))
-                                                              │      perf_output(...)
+                                                              │  bpf_event_output(ctx, e)
+                                                              │   = expr_filter(e) &&
+                                                              │     perf_output(...)
 ```
 
 关键在于**注入时机**。`expr_filter()` 是 `__noinline` 函数，即 `.text` 里的一个
@@ -112,6 +113,7 @@ subprogram。它在 `bpf_object__load()` 内部才被 `bpf_object__relocate_call
 
 | 文件 | 职责 |
 |------|------|
+| `src/bpf-skel/bpf_event.bpf.h` | 每个 BPF 程序都包含它（且只包含它）：`BPF_EVENT_DESC()`、`bpf_event_output()`，并在 BPF 侧带入 `perf_output.bpf.h` 与 `expr_filter.bpf.h` |
 | `src/bpf-skel/expr_filter.bpf.h` | `DEFINE_EXPR_FILTER()` 宏、`EXPR_FILTER_FUNC` 名字。BPF 侧和用户态**共同包含**，保证名字单点定义 |
 | `src/expr.c` | `expr_to_bpf()` 后端。`CONFIG_LIBBPF` 包裹。不依赖 libbpf/BTF |
 | `src/bpf_expr_filter.c` | 全部 BPF 相关逻辑：找占位符、读 BTF 布局、安装指令 |
@@ -130,7 +132,7 @@ subprogram。它在 `bpf_object__load()` 内部才被 `bpf_object__relocate_call
 以 `kvm_exit.bpf.c` 为例：
 
 ```c
-#include "expr_filter.bpf.h"
+#include "bpf_event.bpf.h"                    /* perf_output() 与过滤都在里面 */
 
 DEFINE_EXPR_FILTER(struct kvm_vcpu_event)     /* 声明占位符 */
 
@@ -138,12 +140,21 @@ SEC("raw_tp/kvm_entry")
 int BPF_PROG(kvm_entry)
 {
     ...
-    if (expr_filter(data))                    /* 在输出前裁决 */
-        perf_output(ctx, data, sizeof(*data));
+    bpf_event_output(ctx, data);              /* 过滤 + 输出，一步到位 */
 }
 ```
 
 `DEFINE_EXPR_FILTER()` 的参数就是该程序自己的事件结构体类型，换成别的程序时改这里即可。
+
+`bpf_event_output()` 就是 `if (expr_filter(e)) perf_output(ctx, e, sizeof(*e))`，写成**宏**
+而不是内联函数：`expr_filter()` 的参数类型由 `DEFINE_EXPR_FILTER()` 给出，在
+`bpf_event.bpf.h` 里还不知道；换成 `void *` 的函数会让生成代码失去结构体布局，字段名就无法
+按 BTF 解析成偏移。代价是 `e` 被求值两次——传普通指针即可，别传有副作用的表达式。
+
+iterator 源（`#define BPF_EVENT_ITER`，如 `src/bpf-skel/iter_demo.bpf.c`）同样支持 `/EXPR/`：
+`bpf_event_output(ctx, e)` 先执行 `expr_filter(e)`，只有过滤通过且 `perf_output()` 成功后才写
+1 字节 seq 令牌；被过滤掉的任务不产生令牌，读线程一次 `read()` 返回的就是通过过滤的事件数。
+事件结构体同样必须在可写内存里（单读线程顺序执行，普通 `.bss` 全局 struct 即可）。
 
 ### 4.2 用户态侧，在 open 与 load 之间
 
@@ -445,7 +456,7 @@ EMIT(BPF_LDX_MEM(size, BPF_ACC, BPF_REG_1, offset));
 |------|------|------|
 | `data ≤ v < data + datalen`，且下一条是 `LI` | 字段读 | `BPF_LDX_MEM`（折叠） |
 | `data ≤ v < data + datalen` | 字段取址 | `MOV r0,r1` + `ADD imm` |
-| `str ≤ v < str + strsize` | 字符串字面量 | 报错，见 5.9 |
+| `str ≤ v < str + strsize` | 字符串字面量 | 延迟到 `STREQ`/`STRNE`/`MATCH` 展开，其余位置报错，见 5.6.1 与 5.9 |
 | 其余 | 立即数 | `BPF_MOV64_IMM` / `ld_imm64`，见 5.5.1 |
 
 两处上界的取值有讲究：
@@ -507,6 +518,7 @@ invalid access to map value, value_size=299080 off=561116 size=4
 | `DIVu MODu` | `BPF_DIV / BPF_MOD` | 无符号，`off=0` |
 | `DIV MOD` | `BPF_DIV / BPF_MOD` + `off=1` | 有符号，6.6+，见 5.5.2 |
 | `EQ NE LT GT LE GE`（含 u 变体） | 4 条，见 5.6 | eBPF 无 set-on-condition |
+| `STREQ / STRNE / MATCH` | 按对齐 8/4/2/1 字节展开，见 5.6.1 | `==`/`!=` 仅支持字面量；`~` 支持 `?` 与后缀 `*` |
 | `BZ / BNZ` | `BPF_JMP_IMM(JEQ/JNE, r0, 0, ...)` | 目标需回填 |
 | `JMP` | `BPF_JMP_A` | 目标需回填 |
 | `NTHL / NTHS` | `BPF_ENDIAN(BPF_TO_BE, 32/16)` | 一条搞定 |
@@ -583,6 +595,38 @@ r0 = 1
 
 （第一版实现写成了 `r0 = 1; if(...) goto +1; r0 = 0`，正好踩中这个 bug。）
 
+#### 5.6.1 字符串比较与简单通配符匹配（`STREQ` / `STRNE` / `MATCH`）
+
+事件字段与字符串字面量的 `==` / `!=`（如 `comm == "perf-prof"`、`comm != "systemd"`、
+`"perf-prof" == comm`）以及简单通配符匹配 `~`（如 `comm ~ "perf*"`、`comm ~ "perf?"`、
+`comm ~ "perf?*"`）会在编译期按字面量长度展开为无循环的定长比较：
+
+- **`==` / `!=`**：设字面量长度为 `len`，总共比较 **`len + 1` 字节**（包含结尾 `'\0'`）。因为
+  字面量前 `len` 字节全非零且第 `len` 字节为 `'\0'`，精确比较这 `len + 1` 字节与 `strcmp()`
+  完全等价，且不会读到 `'\0'` 之后的残留脏数据（如 `BPF_CORE_READ_STR_INTO` 复用缓冲区时的
+  旧内容）。
+- **`~`（通配符匹配）**：模式必须是字符串字面量，支持 `?` 与**后缀** `*`（如 `"perf*"`、
+  `"perf?"`、`"?rf*"`、`""`、`"*"`）：
+  - 每个 `?` 展开为单字节加载并检查 `!= '\0'`（匹配任意单个非 NUL 字符）；
+  - 后缀 `*` 只需省略结尾 `'\0'` 的检查（前缀长度为 0 的 `"*"` 直接返回常量 `1`）；无后缀
+    `*` 时照常检查结尾 `'\0'`；
+  - 前缀中每个位置都要求事件字符串对应字节非零，因此字符串提前遇到 `'\0'` 时必定立即失败，
+    同样不会误匹配残留脏数据；
+  - 非后缀 `*`（如 `"*sh"`、`"p*f"`、`"perf*?"`）与字符类 `[...]` 不在 BPF 后端展开，
+    退回用户态过滤。
+- **长度约束**：需要读取的总字节数 `n`（`==`/`!=` 或无后缀 `*` 的 `~` 为 `len + 1`，带后缀
+  `*` 的 `~` 为前缀长度）不得超过字段字节数，否则无法在不越界的前提下匹配，编译期报错并在
+  `bpf:` 事件源下退回用户态过滤。
+- **按对齐分块**：字段偏移已知时，每段连续的字面量字节按当前偏移和段内剩余字节数选择最大的
+  自然对齐宽度（`8 → 4 → 2 → 1` 字节，对应 `BPF_DW` / `BPF_W` / `BPF_H` / `BPF_B`）。例如
+  偏移 32 的 `char comm[16]` 比较 `"perf-prof"`（10 字节）只生成 1 条 `u64` + 1 条 `u16` 加载；
+  `comm ~ "perf*"` 只生成 1 条 `u32` 加载；偏移 33 的 `comm + 1` 比较 `"erf-prof"` 自动按
+  `1 + 2 + 4 + 2` 对齐加载；控制流汇合后偏移未知的指针（如 `(pid > 0 ? comm : comm)`）退回
+  逐字节加载。
+- 两个运行时字符串字段互比（如 `prev_comm == next_comm`、`comm ~ comm`）与内核 ftrace filter
+  一致，不在 BPF 后端展开，保留在用户态过滤。两个字符串字面量之间的 `==` / `!=` / `~` 直接
+  在编译期折叠为常量 0/1。
+
 ### 5.7 跳转回填
 
 `BZ`/`BNZ`/`JMP` 的目标是 VM 指令地址，需要映射到 eBPF 指令下标。做法是：
@@ -636,14 +680,17 @@ EMIT(BPF_ALU64_IMM(BPF_ARSH, BPF_ACC, bits));
 | `ksymbol()` | 依赖用户态 `/proc/kallsyms` 符号表 |
 | `comm_get()` | 依赖用户态 pid→comm 缓存 |
 | `printf()` / `system()` | 是输出/执行动作，不是过滤 |
-| `strncmp()` / `~` / 字符串 `==` `!=` | 需要无界循环 |
+| `strncmp()` | 需要无界循环 |
+| 非后缀 `*` 与 `[...]` 的 `~`（如 `"*sh"`、`"[a-z]*"`） | 需要回溯或字符类解析，退回用户态过滤，见 5.6.1 |
+| 两个运行时字符串 `==` `!=` `~`（如 `prev_comm == next_comm`） | 与内核 ftrace filter 一致，退回用户态过滤，见 5.6.1 |
+| 超出字段长度的字符串比较/模式，或用于 `==` / `!=` / `~` 以外的字面量 | 见 5.6.1 |
 | `syscall_name()` / `exit_reason_str()` | 返回字符串，内核侧无意义 |
 | 数组的**裸变量**下标 | verifier 无法定界，报 `invalid access to map value`。常量和掩码下标可以，见 4.3 |
 
 字段名写错仍然走原有诊断，带 `^` 定位并列出可用字段：
 
 ```
-$ perf-prof bpf:kvm_exit --filter 'nosuchfield == 1'
+$ perf-prof bpf_kvm_exit --filter 'nosuchfield == 1'
 nosuchfield == 1
              ^ undefined variable
 Available variables:
@@ -668,7 +715,7 @@ Available variables:
 商。拿字段当临时变量，就是拿输出的准确性换的。
 
 ⚠️ **注意**：事件可能是 BPF 程序**跨事件保留**的存储，而不是一份临时副本。写掉程序后续
-还要用的字段，会扰动之后的事件，不只是当前这一个。`bpf:kvm_exit` 就是这样：
+还要用的字段，会扰动之后的事件，不只是当前这一个。`bpf_kvm_exit` 就是这样：
 `percpu_event[]` 和 `kvm_vcpu` hashmap 里的条目在 `kvm_exit → kvm_entry` 之间持续存活
 （见 `src/bpf-skel/kvm_exit.h` 里的 `EXIT_TIME()` / `OFFCPU_ACC()` 等暂存宏）。
 
@@ -698,7 +745,7 @@ static __noinline int expr_filter(event_type *event)
 
 ## 七、实例
 
-以下全部取自 `bpf:kvm_exit`，用 `-v` 可以看到 VM 指令和 eBPF 指令两份输出。
+以下全部取自 `bpf_kvm_exit`，用 `-v` 可以看到 VM 指令和 eBPF 指令两份输出。
 
 `struct kvm_vcpu_event`（`src/bpf-skel/kvm_exit.h`）的布局，由 BTF 读出：
 
@@ -823,7 +870,7 @@ BPF: 0: r0 = r1
 第一步永远是 `-v`，它把字段表、VM 指令、eBPF 指令三样都打出来：
 
 ```bash
-perf-prof bpf:kvm_exit --filter '...' -v
+perf-prof bpf_kvm_exit --filter '...' -v
 ```
 
 按报错来源分三类：

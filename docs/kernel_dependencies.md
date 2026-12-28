@@ -262,7 +262,7 @@ __x64_sys_clone / fork / vfork
 
 ## 4 eBPF
 
-**用途**：`--irqs_disabled`、`--tif_need_resched` 等 BPF 过滤器（`src/filter/bpf_filter.c`）、BPF 事件源（`bpf:kvm_exit`）、表达式编译成 eBPF（`src/expr.c`），以及栈回溯里 BPF 程序的符号。
+**用途**：`--irqs_disabled`、`--tif_need_resched` 等 BPF 过滤器（`src/filter/bpf_filter.c`）、BPF 事件源（`bpf:sched_rundelay`）、`bpf_kvm_exit` 分析器、表达式编译成 eBPF（`src/expr.c`），以及栈回溯里 BPF 程序的符号。
 
 **原理**：BPF 程序先由 verifier 检查，再 JIT 成本机指令。JIT 出来的程序要通过 `bpf_jit_kallsyms` 登记为
 内核文本，才能出现在 `/proc/kallsyms`、被栈回溯识别。CO-RE 按 BTF 重定位结构体成员，成员不存在时加载失败。
@@ -292,6 +292,16 @@ __x64_sys_clone / fork / vfork
 - 内核：`arch/x86/kvm/trace.h`；0a62a0319abb ("KVM: x86: Get exit_reason as part of kvm_x86_ops.get_exit_info"), in v5.16
 - 依赖：`src/bpf_kvm_exit.c` `kvm_exit_reason_in_args()`；`src/bpf-skel/kvm_exit.bpf.c`
 - 做法与后果：v5.16 起用 `tp/kvm/kvm_exit` 读 trace entry，之前用 `raw_tp` 读参数。两个程序读的是同一个 tracepoint，无法通过谁存在来区分，所以比较版本号。
+
+#### iter/task 迭代器
+- 内核：`kernel/bpf/task_iter.c`；eaaacd23910f ("bpf: Add task and task/file iterator targets"), in v5.8；pin 在 bpffs 的 iter link 用 `bpf_iter_fops`（`kernel/bpf/inode.c` `bpf_mklink()`），来自 367ec3e4834c ("bpf: Create file bpf iterator"), in v5.8；无 pin 时用 `BPF_ITER_CREATE`（ac51d99bf81c, in v5.8）
+- 依赖：`src/comm_bpf.c` `comm_bpf_scan()`、`src/bpf-skel/task_comm.bpf.c`
+- 做法与后果：comm 初始扫描用 `SEC("iter/task")` 程序读出每个任务的 `pid`（tid）与 `comm`，经 `bpf_seq_write()` 写入迭代器。attach 出的 link pin 在 `/sys/fs/bpf/perf-prof/task_comm`，之后直接 `open()` 该路径按 seq 文件读取，不再加载程序；bpffs 不可用或 pin 失败时用 `bpf_iter_create()` 读本次的 link。程序用 CO-RE，还需要内核 BTF。v5.8 之前加载或 attach 失败，`comm_bpf_scan()` 返回 -1；即使某些低版本内核 backport 了 `iter/task` 且扫描成功，由于该实现可能漏任务导致 pid → comm 映射不全，`comm_enabled()` 仍会继续遍历 `/proc`，只对 BPF 扫描未给出的 tid 调 `get_comm()`。
+
+#### BPF 程序的 JIT 地址只能从 BPF_OBJ_GET_INFO_BY_FD 取
+- 内核：`kernel/bpf/syscall.c` `bpf_prog_get_info_by_fd()`、`kernel/bpf/core.c` `bpf_prog_ksym_set_addr()` / `bpf_prog_ksym_set_name()`；dbecd7388476 ("bpf: get kernel symbol addresses via syscall"), in v4.18；每个子程序的 tag 见 c872bdb38feb ("bpf: include sub program tags in bpf_prog_info"), in v5.0
+- 依赖：`src/bpf_event.c` `bpf_event_ksyms()`，由 `src/tep.c` `tp_bpf_start()` 调用
+- 做法与后果：`info.jited_ksyms` / `jited_func_lens` / `prog_tags` 与内核写进 ksym 树（`/proc/kallsyms` 的 `bpf_prog_<tag>_<name>`）的值同源，按它给 JIT 出来的程序登记名字，callchain 经过它时才显示自己的符号，而不是最近的静态符号（往往是别的进程的 BPF 程序）。`bpf_dump_raw_ok()` 不成立（非 CAP_SYSLOG、`kptr_restrict`）时地址为 0，此时不登记，退回原有行为。
 
 #### cpu v4 指令（符号扩展加载、有符号 div/mod）
 - 内核：1f9a1ea821ff ("bpf: Support new sign-extension load insns")、ec0e2da95f72 ("bpf: Support new signed div/mod instructions."), in v6.6
@@ -325,8 +335,8 @@ BPF 程序的上下文里补齐。BPF 程序挂在 hook 上，对所有任务、
 
 #### 内核 BTF 里不一定有 uapi bpf.h 的匿名枚举
 - 内核：取决于该内核 BTF 的内容（构建时由 pahole 从 DWARF 生成），不能按版本号判断；实测 5.4.0-26-generic 的 BTF 没有 `BPF_ANY`、`BPF_NOEXIST`、`BPF_F_CURRENT_CPU`
-- 依赖：`src/bpf-skel/bpf_event.bpf.h`；`src/bpf-skel/*.bpf.c` 与模块的 `bpf_map_update_elem()`、`perf_output()`
-- 做法与后果：`vmlinux.h` 从 BTF dump，缺这些枚举时源编译失败（未声明的标识符）。它们是 uapi 取值、不会变，`bpf_event.bpf.h` 用宏定义，`vmlinux.h` 里有枚举时宏覆盖它。
+- 依赖：`src/bpf-skel/bpf_flags.bpf.h`（被 `bpf_event.bpf.h` 与 `perf_output.bpf.h` 包含）；`src/bpf-skel/*.bpf.c` 与模块的 `bpf_map_update_elem()`、`perf_output()`
+- 做法与后果：`vmlinux.h` 从 BTF dump，缺这些枚举时源编译失败（未声明的标识符）。它们是 uapi 取值、不会变，`bpf_flags.bpf.h` 用宏定义，`vmlinux.h` 里有枚举时宏覆盖它。
 
 #### 写进 PERF_EVENT_ARRAY 的 perf event 不能 inherit
 - 内核：`kernel/bpf/arraymap.c` `perf_event_fd_array_get_ptr()`；62544ce8e01c ("bpf: fix bpf_perf_event_read() helper"), in v4.4；f91840a32dee ("perf, bpf: Add BPF support to all perf_event types"), in v4.13 起由 `perf_event_read_local()` 返回 `-EOPNOTSUPP`
@@ -346,7 +356,7 @@ BPF 程序的上下文里补齐。BPF 程序挂在 hook 上，对所有任务、
 #### BPF 程序对所有任务、所有 cpu 运行
 - 内核：BPF 挂接机制，v4.4 已有
 - 依赖：`src/tep.c` `tp_evsel_new()`（`--exclude-*` 提示）、`src/bpf_event.c`（进程 scope 由源的 `ops->prepare` 实现）
-- 做法与后果：BPF 程序不受 perf event 的 pid / cgroup / `exclude_*` 约束。`-p` / `-t` 由源自己过滤（`bpf:sched_rundelay`、`bpf:kvm_exit` 把 tgid 写进 rodata），`--cgroups` 被拒绝，`--exclude-*`（含 `-G`）提示不生效。
+- 做法与后果：BPF 程序不受 perf event 的 pid / cgroup / `exclude_*` 约束。`-p` / `-t` 由源自己过滤（`bpf:sched_rundelay` 把 tgid 写进 rodata）、`bpf_kvm_exit` 分析器同样写 `filter_pid`，`--cgroups` 被拒绝，`--exclude-*`（含 `-G`）提示不生效。
 
 #### 全局数据与 bpf-to-bpf 调用
 - 内核：cc8b0b92a169 ("bpf: introduce function calls (function boundaries)"), in v4.16；5722569bb9c3 ("bpf: allow helpers access to map element values"), in v4.11；d8eca5bbb2be ("bpf: implement lookup-free direct value access for maps"), in v5.2；`/sys/kernel/btf/vmlinux`：341dfcf8d78e ("btf: expose BTF info through sysfs"), in v5.4
@@ -377,6 +387,62 @@ BPF 程序的上下文里补齐。BPF 程序挂在 hook 上，对所有任务、
 - 内核：c73464b1c843 ("sched/core: Fix trace_sched_switch()"), in v4.4 起 raw_tp 参数是 `(bool preempt, prev, next)`；fa2c3254d7cf ("sched/tracing: Don't re-read p->state when emitting sched_switch event"), in v5.18 追加 `prev_state`；2f064a59a11f ("sched: Change task_struct::state"), in v5.14 起 `state` 改名为 `__state`
 - 依赖：`src/bpf-skel/sched_rundelay.bpf.c`
 - 做法与后果：只读前三个参数；被抢占的 prev 不论状态都还在运行队列上，没被抢占的只有状态为 `TASK_RUNNING` 才是（如 `yield()`）。`state` 与 `__state` 用 CO-RE 的 flavor 读，不比较版本号。
+
+### 4.2 BPF iterator（iter/task）事件源
+
+**用途**：`src/bpf_event.c` 把 `SEC("iter/task")` 的 BPF 程序作为 `-e bpf:iter_demo` 一类事件源：程序挂在
+`iter/task` 上，读线程 `read()` 匿名 iter fd 时同步遍历任务并用 `bpf_perf_event_output()` 输出结构体，
+样本进入绑定读线程的单个 per-task `PERF_COUNT_SW_BPF_OUTPUT` evsel 的 ring buffer。主线程按令牌
+分批排空 ring 后提交下一批；单次源在 EOF 关闭自身并移除 evsel，`nr_pollfd` 归 0 时框架关闭 dev。
+
+**原理**：`iter/task` 的 `bpf_iter` 没有可挂的事件，必须由用户态主动 `read()`；每次 read 执行 iter 程序，
+程序每输出一个事件写一个字节到 seq 文件作令牌，read 返回的字节数就是本批事件数。程序在调用 read 的
+线程上下文运行，per-task 输出事件只能绑定该线程。
+
+#### iter/task 的结束回调、返回值与 bpf_seq_write()
+- 内核：`kernel/bpf/task_iter.c` `task_seq_stop()`；`kernel/bpf/bpf_iter.c` `bpf_iter_run_prog()`、`bpf_seq_read()`；`kernel/trace/bpf_trace.c` `bpf_seq_write()`；eaaacd23910f ("bpf: Add task and task/file iterator targets"), in v5.8
+- 依赖：`src/bpf-skel/iter_demo.bpf.c` `iter_task()`；`src/bpf-skel/bpf_event.bpf.h` `bpf_event_output()`；`src/bpf_event.c` `bpf_event_iter_complete()`
+- 做法与后果：`task_seq_stop()` 以 `ctx->task == NULL` 调一次程序，程序必须直接返回 0；迭代器程序返回非 0 会被 `bpf_iter_run_prog()` 变成 `-EAGAIN`。程序永远 `return 0`。`bpf_seq_write()` 只给 `BPF_TRACE_ITER` 程序用且 `gpl_only`，seq 溢出返回 `-EOVERFLOW`；程序用 GPL license，只在输出成功后写 1 字节令牌。
+
+#### iter 程序可调用 bpf_perf_event_output()
+- 内核：`kernel/trace/bpf_trace.c` `tracing_prog_func_proto()` / `raw_tp_prog_func_proto()`；v5.8 与当前主线一致
+- 依赖：`src/bpf-skel/iter_demo.bpf.c`；`src/bpf-skel/bpf_event.bpf.h`
+- 做法与后果：iter 程序走 tracing 程序的默认函数原型，可调用 `bpf_perf_event_output()`（`gpl_only=true`），所以源不需要合成样本；输出退回 §4.1 的 `BPF_OUTPUT` 约定（类型 `PERF_COUNT_SW_BPF_OUTPUT`、flags 0、map 1 项）。
+
+#### 匿名 iterator fd 只能 read
+- 内核：`kernel/bpf/bpf_iter.c` `bpf_iter_create()`、`bpf_iter_fops`；`include/uapi/linux/bpf.h` `BPF_ITER_CREATE`；ac51d99bf81c ("bpf: Create anonymous bpf iterator"), in v5.8
+- 依赖：`src/bpf_event.c` `bpf_event_attach_iter()`、`bpf_event_iter_start()`、`bpf_event_iter_stop()`、`bpf_event_iter_close()`
+- 做法与后果：`bpf_program__attach_iter()` 产生 link fd，`bpf_iter_create(link_fd)` 得到匿名 iter fd；`bpf_iter_fops` 只有 open/read/release，无 poll 且 `no_llseek`，状态在 open 时初始化，不能 poll、复位或复用。因此由模块的读线程 `read()` 触发执行，周期源每轮必须新建 fd（本次只实现单次）；stop/close 时关 fd 并销毁 link。
+
+#### bpf_seq_read() 的令牌节流与 -EAGAIN
+- 内核：`kernel/bpf/bpf_iter.c` `bpf_seq_read()`；`MAX_ITER_OBJECTS` e679654a704e ("bpf: Fix a rcu_sched stall issue with bpf task/task_file iterator"), in v5.9；seq 缓冲 32K af65320948b8 ("bpf: Bump iter seq size to support BTF representation of large data structures"), in v5.10
+- 依赖：`src/bpf_event.c` `bpf_event_iter_chunk()`、`bpf_iter_worker_fn()`
+- 做法与后果：`bpf_seq_read()` 在 `seq->count >= size` 时返回，令牌使一次 read 只含 K 个输出；对象超过 `MAX_ITER_OBJECTS`（100 万）无输出时返回 `-EAGAIN`，下次 read 在同一 seq 状态上续读，不丢不重；v5.8 的 seq 缓冲 4K，v5.10 起 32K，所以 K 上限取 4096。`-EAGAIN`/`-EINTR` 在读线程内重试。K = min(4096, dev->pages * page_size / (header + perf_sample_max_size() + 64))，页数用 `prof_dev::pages`（evsel 的 `mmap_pages` 在共享 ring 上恒为 -1）。
+
+#### task iterator 状态与 pid namespace
+- 内核：`kernel/bpf/task_iter.c` `task_iter_init()`、`init_seq_pidns()`；`include/uapi/linux/bpf.h` `bpf_iter_attach_opts.link_info.task`；eaaacd23910f ("bpf: Add task and task/file iterator targets"), in v5.8
+- 依赖：`src/bpf_event.c` `bpf_event_attach_iter()`；`src/bpf-skel/iter_demo.bpf.c`
+- 做法与后果：迭代游标在 `seq->private`，跨 read 续读不丢不重；遍历范围由 `task_active_pid_ns(current)` 决定，即读线程（与主线程同进程、同 pid namespace）的 pid namespace。`bpf_program__attach_iter(prog, NULL)` 的 `link_info` 全 0 即 `BPF_TASK_ITER_ALL`；未来 `-p/-t` 映射到 `link_info.task`。
+
+#### per-task evsel 的输出绑定与 map 项
+- 内核：`kernel/trace/bpf_trace.c` `__bpf_perf_event_output()`；`kernel/events/core.c` `event_sched_in()`；1e33759c788c ("bpf, trace: add BPF_F_CURRENT_CPU flag for bpf_perf_event_output"), in v4.7；d79313303181 ("bpf, trace: fetch current cpu only once"), in v4.8；62544ce8e01c ("bpf: fix bpf_perf_event_read() helper"), in v4.4；f91840a32dee ("perf, bpf: Add BPF support to all perf_event types"), in v4.13
+- 依赖：`src/bpf_event.c` `bpf_event_new()`（`iter_worker_ensure()`）、`bpf_event_bind_outputs()`、`bpf_event_iter_hook()`；`src/monitor.c` `prof_dev_enable()` 遍历 `enable_hooks`
+- 做法与后果：iter 程序在调用 `read()` 的读线程上下文运行，而 `__bpf_perf_event_output()` 检查 `event->oncpu == smp_processor_id()`；per-task 事件的 `oncpu` 只在任务运行时由 `event_sched_in()` 设置，未启用时为 -1。所以 evsel 是绑定该读线程的单个 per-task 事件（`own_cpus={-1}`、`own_threads={reader_tid}`），首次读只能在 `perf_evlist__enable()` 之后提交（`prof_dev_enable()` 执行的 enable 钩子），否则输出被 `-EOPNOTSUPP` 丢弃。1 项 `PERF_EVENT_ARRAY` map 的 key 固定为 0、程序 flags 必须为 0（`BPF_F_CURRENT_CPU` 在 cpu>0 时越界 `-E2BIG`）。写 map 时 `perf_event_fd_array_get_ptr()` 经 `perf_event_read_local()` 只拒绝 inherit 的 `-EOPNOTSUPP`，per-task 的 `-EINVAL`（`hw.target != current`）不拒绝，所以绑定可在主线程做；attr 强制 `inherit=0`、`watermark=0`、`wakeup_events=1`。
+
+#### perf_output_wakeup() 与 wakeup_events
+- 内核：`kernel/events/ring_buffer.c` `perf_output_wakeup()`、`kernel/events/core.c` `perf_poll()`；v3.10 已有
+- 依赖：`src/bpf_event.c` `bpf_event_new()`、`bpf_event_iter_notify()`
+- 做法与后果：iter evsel 强制每个输出都触发唤醒，`perf_output_wakeup()` 置 `rb->poll`，主 epoll 的 `perf_poll()` 取走并回调，主线程才能及时排空本批 ring；否则小批输出可能等到 watermark 才唤醒。
+
+#### libbpf 对 iter 程序与 perf_events map 的处理
+- 内核/库：`lib/bpf/libbpf.c` `bpf_object__open()` 的 `iter+` sec_def、`bpf_program__attach_iter()`、`bpf_map__max_entries()`；本仓库 libbpf（本地补丁）；`BPF_TRACE_ITER`、`BPF_LINK_CREATE`
+- 依赖：`src/bpf_event.c` `source_parse()`、`bpf_event_attach_iter()`、`bpf_event_start()`
+- 做法与后果：open 解析 `iter+` 段定义后 `bpf_program__expected_attach_type()` 已是 `BPF_TRACE_ITER`，源只按它识别 iter（`list`/`help` 无需 root），并要求只有一个 iter 程序；未声明 `max_entries` 的 `PERF_EVENT_ARRAY` 在 open 时读为 0、load 才由 libbpf 填 possible cpus，iter 源显式声明 `max_entries=1` 并在 open 后校验。iter 源不调用 `skel->attach()`（模板拿不到 `obj->links.<prog>`），遍历程序直接 `bpf_program__attach_iter(prog, NULL)`。
+
+#### 过滤与关闭顺序
+- 内核/库：见 3.5、4.1；3b1efb196eee ("bpf, maps: flush own entries on perf map release"), in v4.8
+- 依赖：`src/bpf_event.c` `bpf_event_load()`、`src/bpf_expr_filter.c`；`src/bpf-skel/iter_demo.bpf.c`
+- 做法与后果：iter 源与普通源共用 open→`bpf_expr_filter_apply()`→`ops->prepare`→load 的注入窗口和 BTF 字段读取；事件结构体须在可写内存（单读线程下普通 `.bss` struct 即可）。`PERF_EVENT_ARRAY` 的 map 项持有 perf event 引用，BPF 对象与 evsel 关闭顺序可任选。
 
 ---
 

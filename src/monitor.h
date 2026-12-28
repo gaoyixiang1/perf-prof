@@ -40,25 +40,15 @@ struct monitor * monitor_find(const char *name);
 struct monitor *monitor_next(struct monitor *m);
 int prof_dev_oncpu(struct prof_dev *dev);
 
-/*
- * Profiler callbacks say where an event came from as a (cpu, tid) pair, taken
- * from the binding of the ring buffer it was read from. Exactly one of the two
- * is valid: an event out of a cpu-bound ring buffer has no thread of its own
- * (tid == -1), and one out of a thread-bound ring buffer has no cpu
- * (cpu == -1).
- *
- * Profiler state is keyed by the binding, not by an evlist/mmap array index.
- */
-int prof_dev_add_thread(struct prof_dev *dev, pid_t pid);
-int prof_dev_del_thread(struct prof_dev *dev, pid_t pid);
-int prof_dev_replace_evsel(struct prof_dev *dev, struct perf_evsel *old, struct perf_evsel *new);
-int prof_dev_replace_filter(struct prof_dev *dev, struct perf_evsel **evsel, const char *filter);
 int main_epoll_add(int fd, unsigned int events, void *ptr, handle_event handle);
 int main_epoll_del(int fd);
+/* Parse a time string with optional s/ms/us/ns suffix into nanoseconds. */
+unsigned long nsparse(const char *ptr, char **retptr);
 
 void help(void);
 
 int get_present_cpus(void);
+char *time_str(char *buf, size_t size);
 void print_time(FILE *fp);
 int get_tsc_khz(void);
 
@@ -198,6 +188,7 @@ struct env {
     int usage_self;
     bool using_ptrace;
     bool comm;
+    bool json;
 
     /* kcore profiler */
     bool string;
@@ -207,6 +198,9 @@ struct env {
     int sampling_limit;
     char *perfeval_cpus;
     char *perfeval_pids;
+
+    /* agg */
+    int limit;
 
     /* sql */
     char *query;
@@ -242,6 +236,9 @@ enum {
     OMIT_TIMESTAMP = 1,
     OMIT_CALLCHAIN = 2,
 };
+
+// The lost_end of an open lost range, see monitor::lost().
+#define LOST_END_OPEN ULLONG_MAX
 
 typedef struct monitor {
     struct monitor *next;
@@ -298,6 +295,10 @@ typedef struct monitor {
 
     //PERF_RECORD_LOST             = 2,
     // lost_start: evclock_t, lost_end: evclock_t.
+    // lost_end == LOST_END_OPEN: the lost range opens at lost_start, not known
+    // yet whether a lost follows, event->lost.lost is 0. The events after
+    // lost_start are unsafe until a later lost() of the same cpu and tid
+    // closes it: lost_end is known, event->lost.lost may still be 0.
     void (*lost)(struct prof_dev *dev, union perf_event *event, int cpu, int tid, u64 lost_start, u64 lost_end);
 
     //PERF_RECORD_COMM             = 3,
@@ -471,6 +472,7 @@ struct prof_dev {
         u64 nr_maybe_lost;
         u64 nr_maybe_lost_pause;
         u64 maybe_lost_pause_time; // ns
+        u64 nr_lost_open; // Lost ranges opened by a drain.
         u64 nr_stream_pause;
         u64 stream_pause_time;
     } order;
@@ -508,6 +510,8 @@ struct prof_dev {
         u64 sampled_events;
     } perfeval[2]; // 0: cpu; 1: tid;
     struct list_head ptrace_list;  // link &struct pid_link_dev
+    struct list_head enable_hooks;  // struct prof_dev_hook, run after the evlist is enabled
+    struct list_head disable_hooks; // struct prof_dev_hook, run before the evlist is disabled
 };
 
 extern struct list_head prof_dev_list;
@@ -573,6 +577,39 @@ void prof_dev_flush(struct prof_dev *dev, enum profdev_flush how);
 void prof_dev_print_time(struct prof_dev *dev, u64 evtime, FILE *fp);
 void prof_dev_print_event(struct prof_dev *dev, union perf_event *event, int cpu, int tid, int flags);
 int prof_dev_reopen_output(struct prof_dev *dev);
+
+/*
+ * Profiler callbacks say where an event came from as a (cpu, tid) pair, taken
+ * from the binding of the ring buffer it was read from. Exactly one of the two
+ * is valid: an event out of a cpu-bound ring buffer has no thread of its own
+ * (tid == -1), and one out of a thread-bound ring buffer has no cpu
+ * (cpu == -1).
+ *
+ * Profiler state is keyed by the binding, not by an evlist/mmap array index.
+ */
+int prof_dev_add_thread(struct prof_dev *dev, pid_t pid);
+int prof_dev_del_thread(struct prof_dev *dev, pid_t pid);
+int prof_dev_replace_evsel(struct prof_dev *dev, struct perf_evsel *old, struct perf_evsel *new);
+int prof_dev_replace_filter(struct prof_dev *dev, struct perf_evsel **evsel, const char *filter);
+/* Drain the ring buffer @evsel writes into (main thread). */
+void prof_dev_drain_evsel(struct prof_dev *dev, struct perf_evsel *evsel);
+/*
+ * Remove @evsel from @dev and close/delete it (main thread). May close @dev
+ * through the nr_pollfd rule, and free the bpf_event behind @evsel.
+ */
+void prof_dev_close_evsel(struct prof_dev *dev, struct perf_evsel *evsel);
+
+/*
+ * A hook of a device. Enable hooks run in prof_dev_enable() after the evlist
+ * is enabled (and prof->enabled() returned) while the device is still active;
+ * disable hooks run in prof_dev_disable() before the evlist is disabled. The
+ * hook is embedded in the object that owns the callback, which finds itself
+ * with container_of() on @hook.
+ */
+struct prof_dev_hook {
+    struct list_head node;
+    void (*fn)(struct prof_dev_hook *hook);
+};
 
 /*
  * The final prof_dev refers to the device that finally handles the event and will no
@@ -678,6 +715,27 @@ perfclock_t prof_dev_list_minevtime(void);
 #define PROFILER_ARGV_PROFILER \
     "PROFILER OPTION:" \
 
+/* The help of -e: the syntax of EVENT, then "  ATTR:\n" and the ATTRs of each profiler, then EVENT_HELP_EXPR. */
+#define EVENT_HELP \
+    "Event selector. use '"PROGRAME" list' to list available tp and bpf events.\n"  \
+    "  EVENT,EVENT,...\n"                                                           \
+    "  EVENT: sys:name[/filter/ATTR/ATTR/.../]\n"                                   \
+    "         profiler[/option/ATTR/ATTR/.../]\n"                                   \
+    "         kprobe[:module]:fn[+off][/filter/ATTR/ATTR/.../]\n"                   \
+    "         kprobe:0xADDR[/filter/ATTR/ATTR/.../]\n"                              \
+    "         kretprobe[:module]:fn[/filter/ATTR/ATTR/.../]\n"                      \
+    "         kretprobe:0xADDR[/filter/ATTR/ATTR/.../]\n"                           \
+    "         uprobe:BINARY:fn[+off][/filter/ATTR/ATTR/.../]\n"                     \
+    "         uprobe:BINARY:offset[/filter/ATTR/ATTR/.../]\n"                       \
+    "         uretprobe:BINARY:fn[/filter/ATTR/ATTR/.../]\n"                        \
+    "         uretprobe:BINARY:offset[/filter/ATTR/ATTR/.../]\n"                    \
+    "         bpf:name[/EXPR/ATTR/ATTR/.../]\n"                                     \
+    "  filter: trace events filter\n"                                               \
+    "  EXPR of bpf:name: filter in the kernel, a C expression of its fields\n"
+#define EVENT_HELP_EXPR \
+    "  EXPR:\n"                                                                     \
+    "      C expression. See `"PROGRAME" expr -h` for more information."
+
 // order.c
 int order_init(struct prof_dev *dev);
 void order_deinit(struct prof_dev *dev);
@@ -688,6 +746,8 @@ void order_unregister(struct prof_dev *dev, void *stream);
 int order_mmap_add(struct prof_dev *dev, struct perf_mmap *map);
 void order_mmap_del(struct prof_dev *dev, struct perf_mmap *map);
 bool order_drain(struct prof_dev *dev, struct perf_mmap *map, u64 end);
+/* The maximum size of one sample record (excluding the perf_event_header). */
+int perf_sample_max_size(struct perf_evsel *evsel);
 void order_process(struct prof_dev *dev, struct perf_mmap *target_map, perfclock_t target_tm);
 static inline void order_mmap(struct prof_dev *dev, struct perf_mmap *map) { order_process(dev, map, 0); }
 static inline void order_stream(struct prof_dev *dev) { order_process(dev, NULL, 0); }
@@ -824,6 +884,17 @@ struct comm_notify {
 };
 void global_comm_register_notify(struct comm_notify *node);
 void global_comm_unregister_notify(struct comm_notify *node);
+
+#ifdef CONFIG_LIBBPF
+/*
+ * Scan every task's tid and comm with the iter/task BPF program
+ * (bpf-skel/task_comm.bpf.c), calling @cb once per task.
+ *
+ * Returns 0 when the scan completed, -1 when BPF is unavailable or the
+ * scan failed; the caller then falls back to reading /proc.
+ */
+int comm_bpf_scan(int (*cb)(int tid, const char *comm, void *arg), void *arg);
+#endif
 
 
 //sched.c

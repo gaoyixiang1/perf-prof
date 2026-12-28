@@ -57,7 +57,21 @@ make V=1
 
 # Clean build artifacts
 make clean
+
+# Install (and uninstall) what the package installs
+make install [DESTDIR=root] [BINDIR=/usr/bin]
+make uninstall [DESTDIR=root] [BINDIR=/usr/bin]
 ```
+
+`make install` puts the binary with flamegraph.pl and trace2heatmap.pl, the
+traceevent plugins, the directory of the BPF event modules, the tools of
+`tools/`, the bash completion and the user guide into place, as
+[packages/perf-prof.spec](packages/perf-prof.spec) does. The directories of
+the plugins (`/usr/lib64/perf-prof/traceevent/plugins`) and of the BPF event
+modules (`/usr/lib64/perf-prof/bpf-events`) are where perf-prof loads them
+from, so only `BINDIR` may be moved. `make uninstall` removes them, except
+the BPF event modules of `make M=dir install`, which `make M=dir uninstall`
+removes.
 
 ### Cross-Compilation
 
@@ -181,12 +195,14 @@ perf-prof provides 30+ specialized profilers organized by category:
 ### Data Analysis
 - **sql** - SQL aggregation analysis with SQLite
 - **top** - Key-value statistical analysis
+- **agg** - Group by a field, aggregate count/sum/min/avg/p50/p95/p99/max of a number
 - **multi-trace** - Multi-event relationship analysis
 - **syscalls** - System call latency analysis
 - **python** - Custom Python script event processing
 
 ### Utilities
 - **trace** - Event tracking
+- **bpf-print** - Lightweight BPF event tracing (no stacks)
 - **list** - List tracepoint events
 - **expr** - Expression-based test tool
 - **usdt** - User Statically Defined Tracing
@@ -244,6 +260,10 @@ EVENT: sys:name[/filter/ATTR/ATTR/.../]
        a C expression of the event's fields, run in the kernel: events that
        do not match are never sent to userspace. Sampled only (no counting),
        `-p/-t` trace at most one process, --cgroups is not supported.
+       An iterator source (BPF_TRACE_ITER, e.g. bpf:iter_demo with
+       SEC("iter/task")) scans the tasks once when enabled and exits by
+       itself; its event ATTR period=<time> (s/ms/us/ns) sets the scan
+       period, unset or 0 for one-shot, >0 rescans every period.
 ```
 
 #### Filter Syntax (in-kernel execution)
@@ -267,12 +287,18 @@ EVENT: sys:name[/filter/ATTR/ATTR/.../]
 stack                    # Enable call stack
 alias=str                # Event alias
 max-stack=int            # Max stack depth
+period=time              # BPF iterator events: scan period (s/ms/us/ns); unset/0: one-shot
 key=EXPR                 # Event key for correlation
 top-by=EXPR              # Sort field
 comm=EXPR                # Process name display
 ptr=EXPR                 # Pointer field
 size=EXPR                # Size field
-num=EXPR                 # Number distribution field
+num=EXPR                 # Number to aggregate (agg)
+groupby=EXPR             # Group by a number or a string (agg)
+label=EXPR               # A column after the group: its first event's value (agg)
+orderby=FUNC [asc|desc]  # Sort groups by an aggregate, desc; orderby group|label (agg)
+having=EXPR              # Print the groups whose aggregates, group and label satisfy EXPR (agg)
+unit=str                 # The unit of num, in the titles: sum(us) (agg)
 ```
 
 ## Help System
@@ -300,10 +326,12 @@ num=EXPR                 # Number distribution field
 - [multi-trace](docs/profilers/multi-trace.md) - Multi-event analysis
 - [sql](docs/profilers/sql.md) - SQL aggregation analysis
 - [top](docs/profilers/top.md) - Key-value statistics
+- [agg](docs/profilers/agg.md) - Group-by aggregation
 - [kmemleak](docs/profilers/kmemleak.md) - Memory leak detection
 - [kvm-exit](docs/profilers/kvm-exit.md) - KVM exit analysis
 - [blktrace](docs/profilers/blktrace.md) - Block device I/O tracking
 - [trace](docs/profilers/trace.md) - Event tracing
+- [bpf-print](docs/profilers/bpf-print.md) - Lightweight BPF event tracing
 - [python](docs/profilers/python.md) - Python script event processing
 
 ### Advanced Topics

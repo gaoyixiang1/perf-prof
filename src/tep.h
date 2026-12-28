@@ -96,9 +96,21 @@ struct tp {
     struct expr_prog *mem_size_prog;
     const char *mem_size;
 
-    // num-dist profiler
+    // agg profiler
     struct expr_prog *num_prog;
     const char *num;
+    // the value of the group: a number, or a string if groupby_prog->ret_string.
+    struct expr_prog *groupby_prog;
+    const char *groupby;
+    // shown next to the group, the value of its first event: a number, or a
+    // string if label_prog->ret_string.
+    struct expr_prog *label_prog;
+    const char *label;
+    const char *orderby;
+    // compiled by agg: the variables are its aggregate functions, not event fields.
+    const char *having;
+    // the unit of num, e.g. us.
+    const char *unit;
 
     // multi-trace profiler
     // unsigned long tp_get_key(struct tp *tp, ...)
@@ -148,6 +160,8 @@ struct tp {
     // bpf:xxx, see bpf_event.h
     struct bpf_event_source *bpf_src;
     struct bpf_event *bpf;  // created by tp_evsel_new(), freed by tp_list_free()
+    u64 period;             // iter source: ATTR period= in ns; 0 = one-shot
+    bool period_set;        // ATTR period= was given (even as 0)
 };
 
 struct tp_list {

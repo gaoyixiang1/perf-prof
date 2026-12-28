@@ -166,7 +166,8 @@
         <li><span class="zh"><code>/EXPR/</code> 是 C 表达式，编译成 eBPF 注入 BPF 程序，在内核中过滤</span><span class="en"><code>/EXPR/</code> is a C expression compiled to eBPF and injected into the program — filtered in the kernel</span></li>
         <li><span class="zh">字段来自 BTF：<code>help</code> 查看说明，python / sql 直接按字段读取</span><span class="en">Fields come from BTF: <code>help</code> documents them; python / sql read them by name</span></li>
         <li><span class="zh">BPF 后端不支持的表达式（如旧内核的有符号除法）回退到用户态过滤</span><span class="en">Expressions the BPF backend can't run (e.g. signed division on old kernels) fall back to user-space filtering</span></li>
-        <li><span class="zh">现有事件源：<code>bpf:sched_rundelay</code>（调度延迟）、<code>bpf:kvm_exit</code>（KVM 退出延迟）</span><span class="en">Available: <code>bpf:sched_rundelay</code> (run delay) and <code>bpf:kvm_exit</code> (KVM exit latency)</span></li>
+        <li><span class="zh">现有事件源：<code>bpf:sched_rundelay</code>（调度延迟）、<code>bpf:iter_demo</code>（iterator 示例）等</span><span class="en">Available: <code>bpf:sched_rundelay</code> (run delay), <code>bpf:iter_demo</code> (iterator demo) and others</span></li>
+        <li><span class="zh">iterator 源：<code>bpf:iter_demo</code>（<code>iter/task</code>）打开后读一遍所有任务并自行退出；事件属性 <code>period=</code> 预留周期扫描（周期源暂未实现）</span><span class="en">Iterator source: <code>bpf:iter_demo</code> (<code>iter/task</code>) scans every task once and exits; event ATTR <code>period=</code> reserves periodic scans (not implemented yet)</span></li>
         <li><span class="zh">BPF 事件模块：自写的 <code>xxx.bpf.c</code> 用 <code>make M=dir</code> 编成 <code>xxx.event.so</code>，装进 <code>/usr/lib64/perf-prof/bpf-events/</code> 或用 <code>PERF_PROF_BPF_EVENT_PATH</code> 指定，运行时加载为 <code>bpf:xxx</code>，用法与内置事件一致</span><span class="en">BPF event modules: <code>make M=dir</code> builds your <code>xxx.bpf.c</code> into <code>xxx.event.so</code>; install it under <code>/usr/lib64/perf-prof/bpf-events/</code> or set <code>PERF_PROF_BPF_EVENT_PATH</code>, and it loads as <code>bpf:xxx</code></span></li>
       </ul>
       <div class="flowline">
@@ -178,11 +179,11 @@
 <pre><code><span class="c"># fields and description, from BTF</span>
 perf-prof trace -e <span class="v">bpf:sched_rundelay</span> help
 
-<span class="c"># run delay &gt; 1ms, filtered in the kernel</span>
+<span class="c"># iterator source: scan every task once, then exit</span>
+perf-prof trace -e <span class="v">bpf:iter_demo</span>
+perf-prof trace -e '<span class="v">bpf:iter_demo</span>/<span class="s">pid&lt;10</span>/'</code></pre>
+<pre><code><span class="c"># run delay &gt; 1ms, filtered in the kernel</span>
 perf-prof trace -e '<span class="v">bpf:sched_rundelay</span>/<span class="s">rundelay&gt;1000000</span>/' -C 0
-
-<span class="c"># KVM exits slower than 1ms on CPUs 1-4</span>
-perf-prof trace -e '<span class="v">bpf:kvm_exit</span>/<span class="s">exit_latency&gt;1000000</span>/' -C 1-4
 
 <span class="c"># aggregate with SQL every second</span>
 perf-prof sql -e <span class="v">bpf:sched_rundelay</span> -i 1000 \
@@ -309,6 +310,7 @@ perf-prof multi-trace \
     <div class="pgrid">
       <div class="pcat rv"><h4 style="color:var(--cyan)"><span class="zh">跟踪</span><span class="en">Trace</span></h4>
         <a class="prof" href="profilers/trace.md"><b>trace</b><span><span class="zh">打印事件与调用栈，支持 kprobe / uprobe / BPF 事件</span><span class="en">Print events and stacks; kprobe / uprobe / BPF events</span></span></a>
+        <a class="prof" href="profilers/bpf-print.md"><b>bpf-print</b><span><span class="zh">轻量打印 BPF 事件（无栈）</span><span class="en">Lightweight BPF event printing (no stacks)</span></span></a>
         <div class="prof"><b>event-care</b><span><span class="zh">检查事件丢失与乱序</span><span class="en">Check events for loss and misordering</span></span></div>
         <div class="prof"><b>usdt</b><span><span class="zh">添加 / 删除 USDT 探针</span><span class="en">Add / delete USDT probes</span></span></div>
         <a class="prof" href="profilers/python.md"><b>python</b><span><span class="zh">Python 脚本处理事件</span><span class="en">Process events in Python</span></span></a>
@@ -323,7 +325,8 @@ perf-prof multi-trace \
         <a class="prof" href="profilers/top.md"><b>top</b><span><span class="zh">按任意键聚合，Top-N 排序</span><span class="en">Aggregate by any key, Top-N</span></span></a>
         <a class="prof" href="profilers/sql.md"><b>sql</b><span><span class="zh">把事件当作 SQLite 表查询</span><span class="en">Query events as SQLite tables</span></span></a>
         <div class="prof"><b>stat · percpu-stat</b><span><span class="zh">事件计数</span><span class="en">Event counters</span></span></div>
-        <div class="prof"><b>num-dist · hrcount</b><span><span class="zh">数值分布、高精度计数</span><span class="en">Value distribution, hi-res counts</span></span></div>
+        <a class="prof" href="profilers/agg.md"><b>agg</b><span><span class="zh">分组聚合，count / sum / p50 / p95 / p99</span><span class="en">Group by, count / sum / p50 / p95 / p99</span></span></a>
+        <div class="prof"><b>hrcount</b><span><span class="zh">高精度计数</span><span class="en">Hi-res counts</span></span></div>
       </div>
       <div class="pcat rv"><h4 style="color:var(--blue)"><span class="zh">CPU 与调度</span><span class="en">CPU &amp; scheduling</span></h4>
         <a class="prof" href="profilers/profile.md"><b>profile</b><span><span class="zh">CPU 采样、火焰图</span><span class="en">CPU sampling, flame graphs</span></span></a>
@@ -338,7 +341,7 @@ perf-prof multi-trace \
       </div>
       <div class="pcat rv"><h4 style="color:var(--orange)"><span class="zh">虚拟化与 IO</span><span class="en">Virt &amp; IO</span></h4>
         <a class="prof" href="profilers/kvm-exit.md"><b>kvm-exit</b><span><span class="zh">VM-Exit 延迟与退出原因</span><span class="en">VM-exit latency and reasons</span></span></a>
-        <div class="prof"><b>bpf:kvm_exit</b><span><span class="zh">基于 BPF 的 KVM 退出延迟</span><span class="en">BPF-based KVM exit latency</span></span></div>
+        <div class="prof"><b>bpf_kvm_exit</b><span><span class="zh">基于 BPF 的 KVM 退出延迟</span><span class="en">BPF-based KVM exit latency</span></span></div>
         <div class="prof"><b>kvmmmu</b><span><span class="zh">观察 kvm_mmu_page 的映射</span><span class="en">kvm_mmu_page mappings</span></span></div>
         <a class="prof" href="profilers/blktrace.md"><b>blktrace</b><span><span class="zh">块 IO 各阶段延迟</span><span class="en">Block IO per-stage latency</span></span></a>
       </div>
@@ -370,9 +373,9 @@ perf-prof multi-trace \
       <div class="gi rv"><h4><span class="zh">进程 D / S 状态</span><span class="en">Tasks stuck in D / S</span></h4><p><span class="zh">状态耗时分布与堆栈</span><span class="en">State time and stacks</span></p><code>task-state</code><code>syscalls</code></div>
       <div class="gi rv"><h4><span class="zh">IO 慢</span><span class="en">Slow IO</span></h4><p><span class="zh">块设备 IO 全链路延迟</span><span class="en">Block IO end-to-end latency</span></p><code>blktrace</code></div>
       <div class="gi rv"><h4><span class="zh">内存泄漏</span><span class="en">Memory leak</span></h4><p><span class="zh">分配 / 释放配对追踪</span><span class="en">Track alloc / free pairs</span></p><code>kmemleak</code><code>kmemprof</code><code>page-faults</code></div>
-      <div class="gi rv"><h4><span class="zh">虚拟化开销</span><span class="en">Virtualization overhead</span></h4><p><span class="zh">VM-Exit 延迟与原因</span><span class="en">VM-exit latency and reasons</span></p><code>kvm-exit</code><code>bpf:kvm_exit</code><code>kvmmmu</code></div>
+      <div class="gi rv"><h4><span class="zh">虚拟化开销</span><span class="en">Virtualization overhead</span></h4><p><span class="zh">VM-Exit 延迟与原因</span><span class="en">VM-exit latency and reasons</span></p><code>kvm-exit</code><code>bpf_kvm_exit</code><code>kvmmmu</code></div>
       <div class="gi rv"><h4><span class="zh">系统卡顿 / 锁死</span><span class="en">Stalls / lockups</span></h4><p><span class="zh">关中断、锁死前的内核栈</span><span class="en">IRQs off, stacks before a lockup</span></p><code>irq-off</code><code>watchdog</code></div>
-      <div class="gi rv"><h4><span class="zh">事件聚合统计</span><span class="en">Aggregate events</span></h4><p><span class="zh">按维度聚合，Top-N</span><span class="en">Group by dimension, Top-N</span></p><code>top</code><code>sql</code><code>num-dist</code><code>stat</code></div>
+      <div class="gi rv"><h4><span class="zh">事件聚合统计</span><span class="en">Aggregate events</span></h4><p><span class="zh">按维度聚合，Top-N</span><span class="en">Group by dimension, Top-N</span></p><code>top</code><code>sql</code><code>agg</code><code>stat</code></div>
     </div>
   </div>
 </section>

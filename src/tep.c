@@ -228,8 +228,10 @@ void tep__unref(void)
             function_resolver_unref();
             resolver_ref = 0;
         }
-        if (plugins)
+        if (plugins) {
             tep_unload_plugins(plugins, tep);
+            plugins = NULL;
+        }
         tep_free(tep);
         tep = NULL;
     } else
@@ -663,9 +665,42 @@ static char *rm_quotes(char *s, char fill)
     return s;
 }
 
+/*
+ * The SQL clauses of agg take a space as well as '=', and are matched by
+ * prefix: "groupby pid", "label comm", "orderby group asc", "having sum>10", or
+ * "having=sum==10". Matching the keyword first keeps a '=' in the value,
+ * e.g. "having sum==10", from splitting the attribute.
+ *
+ * Returns the value, and terminates attr after the keyword, or NULL if attr
+ * is not a clause.
+ */
+static char *sql_clause(char *attr)
+{
+    static const char *clauses[] = {"groupby", "label", "orderby", "having"};
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(clauses); i++) {
+        size_t len = strlen(clauses[i]);
+        char *value = attr + len;
+
+        if (strncmp(attr, clauses[i], len) != 0)
+            continue;
+        if (*value == '=')
+            value++;
+        else if (*value == ' ') {
+            while (*value == ' ')
+                value++;
+        } else
+            continue;
+        attr[len] = '\0';
+        return value;
+    }
+    return NULL;
+}
+
 enum event_head_kind {
     EVT_HEAD_TRACEPOINT,   /* sys:name */
-    EVT_HEAD_PROFILER,     /* profiler[/option/...] or profiler:X (e.g., bpf:kvm_exit) */
+    EVT_HEAD_PROFILER,     /* profiler[/option/...] */
     EVT_HEAD_KPROBE,       /* kprobe:[module:]fn[+off] | kprobe:0xADDR */
     EVT_HEAD_KRETPROBE,    /* kretprobe:[module:]fn    | kretprobe:0xADDR */
     EVT_HEAD_UPROBE,       /* uprobe:binary:fn[+off]   | uprobe:binary:offset */
@@ -765,11 +800,12 @@ static int parse_event_head(char *s, struct event_head *out)
     }
 
     /*
-     * A BPF event source comes before the profilers: `-e bpf:kvm_exit' is the
-     * source, while the command `perf-prof bpf:kvm_exit' is still the profiler.
-     * It also hides a tracepoint of the same name; tracefs had a `bpf' system
-     * since a67edbf4fb6d ("bpf: add initial bpf tracepoints"), in v4.11, until
-     * 4d220ed0f814 ("bpf: remove tracepoints from bpf core"), in v4.18.
+     * A BPF event source comes before the profilers: `-e bpf:sched_rundelay' is
+     * the source. It also hides a tracepoint of the same name; tracefs had a
+     * `bpf' system since a67edbf4fb6d ("bpf: add initial bpf tracepoints"), in
+     * v4.11, until 4d220ed0f814 ("bpf: remove tracepoints from bpf core"), in
+     * v4.18. A name of the `bpf' system that is not a source falls through, and
+     * the head is parsed as before it.
      */
     if (head_starts_with(s, "bpf:", &rest)) {
         bool found;
@@ -789,11 +825,10 @@ static int parse_event_head(char *s, struct event_head *out)
 
     /* Non-probe. Determine tracepoint vs profiler.
      *
-     * A profiler name may itself contain ':' (e.g. "bpf:kvm_exit" is a single
-     * profiler name registered via MONITOR_REGISTER). So the whole head — up
-     * to the first '/' if any — must be tried against monitor_find() FIRST.
-     * Only if that fails, and the head contains ':', do we fall back to
-     * "sys:name" tracepoint parsing.
+     * A name registered via MONITOR_REGISTER is tried whole, colon or not, so
+     * the head — up to the first '/' if any — must be tried against
+     * monitor_find() FIRST. Only if that fails, and the head contains ':', do
+     * we fall back to "sys:name" tracepoint parsing.
      *
      * monitor_find() needs a null-terminated string, so temporarily terminate
      * at slash_naive and restore before returning — the input must be pristine
@@ -1026,10 +1061,10 @@ static int tp_kprobe_uprobe(struct tp *tp, enum event_head_kind kind, char *body
         /* Verify the target function exists in /proc/kallsyms.
          * ksyms is pinned here (via ksyms_get) so a burst of kprobes
          * in a single -e reuses one parsed symbol table. The matching
-         * ksyms_put() is issued at tp_list_new() exit, keyed on
+         * global_ksyms_put() is issued at tp_list_new() exit, keyed on
          * tp->kprobe_func being non-NULL — mirroring the uprobe_path
          * pin/unpin pattern. */
-        ksyms = ksyms_get();
+        ksyms = global_ksyms_get();
         if (!ksyms) {
             fprintf(stderr, "%s: cannot load /proc/kallsyms to verify '%s'\n",
                     is_ret ? "kretprobe" : "kprobe", fn);
@@ -1045,7 +1080,7 @@ static int tp_kprobe_uprobe(struct tp *tp, enum event_head_kind kind, char *body
             else
                 fprintf(stderr, "%s: symbol '%s' not found in /proc/kallsyms\n",
                         is_ret ? "kretprobe" : "kprobe", fn);
-            ksyms_put();
+            global_ksyms_put();
             if (first_colon)
                 *first_colon = ':';
             return -1;
@@ -1275,8 +1310,8 @@ struct tp_list *tp_list_new(struct prof_dev *dev, char *event_str)
 
         /* parse_event_head leaves the input untouched. For tracepoint /
          * probe events, split sys from body by terminating the ':' between
-         * them. For profiler heads, `body` is NULL and the ':' inside
-         * "bpf:kvm_exit"-style names must be preserved as part of `sys`. */
+         * them. For profiler heads, `body` is NULL and a ':' in the name
+         * must be preserved as part of `sys`. */
         if (head.body)
             head.body[-1] = '\0';
 
@@ -1359,7 +1394,8 @@ struct tp_list *tp_list_new(struct prof_dev *dev, char *event_str)
                 attr = s;
                 *sep = '\0';
                 s = sep + 1;
-                if ((sep = next_sep(attr, '=')) != NULL) {
+                if ((value = sql_clause(attr)) == NULL &&
+                    (sep = next_sep(attr, '=')) != NULL) {
                     *sep = '\0';
                     value = sep + 1;
                 }
@@ -1422,6 +1458,26 @@ struct tp_list *tp_list_new(struct prof_dev *dev, char *event_str)
 
                     tp->num_prog = prog;
                     tp->num = value;
+                } else if (strcmp(attr, "groupby") == 0) {
+                    if (!fields) fields = tep__event_fields(id);
+                    if (fields)  prog = expr_compile(value, fields);
+                    if (!prog) { free(fields); goto err_out; }
+
+                    tp->groupby_prog = prog;
+                    tp->groupby = value;
+                } else if (strcmp(attr, "label") == 0) {
+                    if (!fields) fields = tep__event_fields(id);
+                    if (fields)  prog = expr_compile(value, fields);
+                    if (!prog) { free(fields); goto err_out; }
+
+                    tp->label_prog = prog;
+                    tp->label = value;
+                } else if (strcmp(attr, "orderby") == 0) {
+                    tp->orderby = value;
+                } else if (strcmp(attr, "having") == 0) {
+                    tp->having = value;
+                } else if (strcmp(attr, "unit") == 0) {
+                    tp->unit = value;
                 } else if (strcmp(attr, "key") == 0) {
                     if (!fields) fields = tep__event_fields(id);
                     if (fields)  prog = expr_compile(value, fields);
@@ -1482,6 +1538,26 @@ struct tp_list *tp_list_new(struct prof_dev *dev, char *event_str)
                 } else if (strcmp(attr, "batch") == 0) {
                     tp->batch = value ? atoi(value) : 1;
                     if (tp->batch < 1) tp->batch = 1;
+                } else if (strcmp(attr, "period") == 0) {
+                    char *end = NULL;
+                    unsigned long ns;
+
+                    if (!tp->bpf_src || !bpf_event_source_is_iter(tp->bpf_src)) {
+                        fprintf(stderr, "%s:%s: period= is only supported by BPF iterator events\n",
+                                sys, name);
+                        goto err_out;
+                    }
+                    if (!value || !value[0]) {
+                        fprintf(stderr, "Syntax error: period= needs a time value\n");
+                        goto err_out;
+                    }
+                    ns = nsparse(value, &end);
+                    if (!end || *end != '\0') {
+                        fprintf(stderr, "Syntax error: invalid period value: %s\n", value);
+                        goto err_out;
+                    }
+                    tp->period = ns;
+                    tp->period_set = true;
                 } else if (*attr) {
                     fprintf(stderr, "Syntax error: Unknown attr %s\n", attr);
                     goto err_out;
@@ -1551,7 +1627,7 @@ struct tp_list *tp_list_new(struct prof_dev *dev, char *event_str)
         if (tp_list->tp[i].uprobe_path)
             syms__file_unpin(tp_list->tp[i].uprobe_path);
         if (tp_list->tp[i].kprobe_func)
-            ksyms_put();
+            global_ksyms_put();
     }
 
     tep__unref();
@@ -1562,12 +1638,14 @@ err_out:
         if (tp_list->tp[i].uprobe_path)
             syms__file_unpin(tp_list->tp[i].uprobe_path);
         if (tp_list->tp[i].kprobe_func)
-            ksyms_put();
+            global_ksyms_put();
     }
     tep__unref();
     tp_list_free(tp_list);
     return NULL;
 }
+
+static void tp_bpf_ksyms_del(void *priv, unsigned long long addr, unsigned int len, const char *name);
 
 void tp_list_free(struct tp_list *tp_list)
 {
@@ -1598,6 +1676,10 @@ void tp_list_free(struct tp_list *tp_list)
             expr_destroy(tp->mem_size_prog);
         if (tp->num_prog)
             expr_destroy(tp->num_prog);
+        if (tp->groupby_prog)
+            expr_destroy(tp->groupby_prog);
+        if (tp->label_prog)
+            expr_destroy(tp->label_prog);
         if (tp->key_prog)
             expr_destroy(tp->key_prog);
         if (tp->printkey_prog)
@@ -1616,6 +1698,8 @@ void tp_list_free(struct tp_list *tp_list)
                 perf_evsel__set_own_cpus(tp->evsel, NULL);
             perf_cpu_map__put(tp->cpus);
         }
+        if (tp->bpf)
+            bpf_event_ksyms(tp->bpf, tp_bpf_ksyms_del, NULL);
         bpf_event_free(tp->bpf);
         if (tp->tp_cpu_prog)
             expr_destroy(tp->tp_cpu_prog);
@@ -1791,16 +1875,24 @@ static void trace_print_lat_fmt(struct trace_entry *entry)
     }
 }
 
+/*
+ * Kernel constraint: perf_event_pid() and perf_event_tid() in
+ * kernel/events/core.c report -1 in the sample header for an exiting task
+ * (pid_alive() is false), to tell it from an idle thread's 0. Since
+ * 1d953111b648 ("perf/core: Don't report zero PIDs for exiting tasks"),
+ * in v4.14. tp_print_event() prints the tid as -1 and its comm as "<exit>";
+ * before v4.14 it is 0, printed as 0 and "<...>".
+ */
 void tp_print_event(struct tp *tp, unsigned long long ts, int cpu, int tid, void *data, int size)
 {
     if (!tp)
         tep__print_event(ts, cpu, data, size);
     else {
         struct trace_entry *entry = data;
-        char *comm = global_comm_get(tid);
+        char *comm = tid < 0 ? NULL : global_comm_get(tid);
         char *name = tp->id <= TRACE_EVENT_TYPE_MAX ? tp->name : (tp->alias ? : tp->name);
 
-        printf("%16s %6u ", comm ? : "<...>", tid);
+        printf("%16s %6d ", comm ? : (tid < 0 ? "<exit>" : "<...>"), tid);
         // The raw data of a BPF event has no trace_entry with the flags: empty, as "....".
         if (tp_is_bpf(tp))
             printf("....");
@@ -1812,7 +1904,7 @@ void tp_print_event(struct tp *tp, unsigned long long ts, int cpu, int tid, void
         else printf(" [---]");
 
         ts = (ts + 500) / 1000; // us
-        printf(" %llu.%06llu: %s:%s:", ts/USEC_PER_SEC, ts%USEC_PER_SEC, tp->sys, name);
+        printf(" %llu.%06llu: %s:%s: ", ts/USEC_PER_SEC, ts%USEC_PER_SEC, tp->sys, name);
 
         if (tp->id <= TRACE_EVENT_TYPE_MAX) {
             struct tep_record record = {.size = size, .data = data};
@@ -1827,7 +1919,7 @@ void tp_print_event(struct tp *tp, unsigned long long ts, int cpu, int tid, void
                 } else
                     trace_seq_reset(&s);
 
-                tep_print_event(tep, &s, &record, " %s\n", TEP_PRINT_INFO);
+                tep_print_event(tep, &s, &record, "%s\n", TEP_PRINT_INFO);
                 trace_seq_do_fprintf(&s, stdout);
             } else
                 printf("\n");
@@ -1837,16 +1929,16 @@ void tp_print_event(struct tp *tp, unsigned long long ts, int cpu, int tid, void
         } else {
             if (tp->id == KPROBE) {
                 struct kprobe_trace_entry_head *field = data;
-                printf(" (0x%lx)\n", field->ip);
+                printf("(0x%lx)\n", field->ip);
             } else if (tp->id == KRETPROBE) {
                 struct kretprobe_trace_entry_head *field = data;
-                printf(" (0x%lx <- 0x%lx)\n", field->ret_ip, field->func);
+                printf("(0x%lx <- 0x%lx)\n", field->ret_ip, field->func);
             } else if (tp->id == UPROBE) {
                 struct uprobe_trace_entry_head *field = data;
-                printf(" (0x%lx)\n", field->vaddr[0]);
+                printf("(0x%lx)\n", field->vaddr[0]);
             } else if (tp->id == URETPROBE) {
                 struct uprobe_trace_entry_head *field = data;
-                printf(" (0x%lx <- 0x%lx)\n", field->vaddr[1], field->vaddr[0]);
+                printf("(0x%lx <- 0x%lx)\n", field->vaddr[1], field->vaddr[0]);
             }
         }
     }
@@ -1951,6 +2043,7 @@ struct perf_evsel *tp_evsel_new(struct tp *tp, struct perf_event_attr *tmpl)
 
     if (tp_is_bpf(tp)) {
         struct bpf_event_scope scope;
+        struct bpf_event_config config;
         int cpu_list[perf_cpu_map__nr(tp->cpus ? : tp->dev->cpus)];
         int tgids[perf_thread_map__nr(tp->dev->threads)];
         struct env *env = tp->dev->env;
@@ -1971,7 +2064,9 @@ struct perf_evsel *tp_evsel_new(struct tp *tp, struct perf_event_attr *tmpl)
         // tp->cpus is in the scope: the evsel has the cpus of the instance.
         if (tp_bpf_scope(tp->dev, tp->cpus, &scope, cpu_list, tgids) < 0)
             return NULL;
-        tp->bpf = bpf_event_new(tp->bpf_src, &scope, attr);
+        config.scope = scope;
+        config.period = tp->period;
+        tp->bpf = bpf_event_new(tp->bpf_src, &config, attr, tp->dev);
         evsel = tp->bpf ? bpf_event_evsel(tp->bpf) : NULL;
     } else
         evsel = perf_evsel__new(attr);
@@ -2057,6 +2152,16 @@ err_return:
     return err;
 }
 
+static void tp_bpf_ksyms_add(void *priv, unsigned long long addr, unsigned int len, const char *name)
+{
+    global_ksyms_add_dyn(addr, len, name, "bpf");
+}
+
+static void tp_bpf_ksyms_del(void *priv, unsigned long long addr, unsigned int len, const char *name)
+{
+    global_ksyms_del_dyn(addr, len);
+}
+
 int tp_bpf_start(struct tp *tp)
 {
     struct expr_prog *prog = NULL;
@@ -2085,8 +2190,17 @@ int tp_bpf_start(struct tp *tp)
     }
     if (prog)
         expr_destroy(prog);
-    if (err < 0)
+    if (err < 0) {
         fprintf(stderr, "%s:%s failed to start\n", tp->sys, tp->name);
+        return err;
+    }
+    /*
+     * Add the JITed functions of the programs just loaded to the kernel
+     * symbols, which were read before they existed: a callchain through them
+     * would otherwise resolve to whatever static symbol is nearest below,
+     * often another process's BPF program.
+     */
+    bpf_event_ksyms(tp->bpf, tp_bpf_ksyms_add, NULL);
     return err;
 }
 

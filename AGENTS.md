@@ -46,7 +46,7 @@ perf-prof的目标是为问题分析提供更多可能，在性能、灵活性�
 ```
 perf-prof/
 ├── src/                  # 项目源码：框架 + 所有分析器（52 个 .c 文件）
-│   ├── bpf-skel/        # BPF skeleton 程序（bpf:kvm_exit 用）
+│   ├── bpf-skel/        # BPF skeleton 程序（bpf_kvm_exit 用）
 │   ├── filter/          # 三层事件过滤器实现
 │   └── sqlite/          # SQLite 引擎和扩展（sql profiler 用）
 ├── lib/                  # 第三方基础库（多来自 Linux 内核）
@@ -114,7 +114,7 @@ perf-prof/
 | I/O / 存储 | `blktrace.c`, `llcstat.c`, `tlbstat.c` |
 | 硬件性能 | `hwstat.c`, `ldlat-loads.c`, `ldlat-stores.c`, `split-lock.c` |
 | 中断/定时器 | `hrtimer.c`, `hrcount.c`, `irq-off.c`, `watchdog.c` |
-| 事件跟踪 | `trace.c`, `event-care.c`, `stat.c`, `percpu-stat.c`, `num-dist.c` |
+| 事件跟踪 | `trace.c`, `event-care.c`, `stat.c`, `percpu-stat.c`, `agg.c` |
 | 断点/内存读 | `breakpoint.c`, `kcore.c` |
 | 探针管理 | `usdt.c` |
 | 脚本/查询 | `python.c`（需 `CONFIG_LIBPYTHON`）, `sql.c`（+ `src/sqlite/`） |
@@ -130,8 +130,11 @@ perf-prof/
 
 ### `src/bpf-skel/` — BPF Skeleton
 
-- `kvm_exit.bpf.c`：目前唯一的 BPF 程序（`bpf:kvm_exit` 分析器用）
+- `kvm_exit.bpf.c`：目前唯一的 BPF 程序（`bpf_kvm_exit` 分析器用）
+- `bpf_event.bpf.h`：每个 BPF 程序都包含它（且只包含它）：`BPF_EVENT_DESC()`、
+  `bpf_event_output()`，以及它带入的 `perf_output()` 与 `DEFINE_EXPR_FILTER()`
 - `expr_filter.bpf.h`：`DEFINE_EXPR_FILTER()` 占位符宏（见"BPF 事件源的内核态过滤"）
+- `perf_output.bpf.h` / `bpf_flags.bpf.h`：事件输出与 vmlinux.h 可能缺的 uapi 标志
 - `slot_check.bpf.c`：构建期寄存器自检的被测样本，不链接进 perf-prof
 - `vmlinux.h`：内核类型定义（构建时通过 `bpftool btf dump` 生成）
 - `kvm_exit.skel.h`：libbpf 生成的 skeleton 头文件（构建时生成）
@@ -145,7 +148,9 @@ BPF 程序生成的事件也能做**内核态**过滤：用户给的表达式被
 
 - **注入窗口**：必须在 `bpf_object__open()` 之后、`bpf_object__load()` 之前替换。subprog 是在 load 内部才被复制进各调用点的，所以替换后的指令数**可以**和占位符不同，不需要预留补丁区。
 - **占位符不能随便改**：`__noinline` + `asm volatile` 消费 `event`、不引用任何全局变量，  这几条缺一不可（各自去掉后的失败方式见该文档第六节）。
-- **给新 BPF 程序加过滤**：`.bpf.c` 里写 `DEFINE_EXPR_FILTER(struct 你的事件类型)`、在输出前 `if (expr_filter(data))`。
+- **给新 BPF 程序加过滤**：`.bpf.c` 里写 `DEFINE_EXPR_FILTER(struct 你的事件类型)`、输出时调
+  `bpf_event_output(ctx, data)`（`bpf_event.bpf.h` 提供，内部就是 `if (expr_filter(data))
+  perf_output(...)`；因为占位符的类型来自 `DEFINE_EXPR_FILTER()`，它只能是宏）。
   事件结构体须为定长 struct、成员是标量或标量数组，且位于可写内存（`.bss` 或 map value，因为表达式允许赋值）。
 - **不支持的构造要在编译期报错**，别把问题留给 verifier 报晦涩信息。
 - **内核版本判断放在生成指令之前**，且是运行时的（如有符号 `/` `%` 需 6.6+）—— perf-prof 编译一次、可能跑在任意内核上。
@@ -451,6 +456,11 @@ pytest --runtime=20 --memleak-check=2000
 13. **只需要现有模块的一个子集时，不要为接上它去扩展那个模块**：按真实需要给最小接口。
     反例：为让 BPF 事件源跟踪多个进程，给 `pid_filter` 加"输出取值集合"；正例：scope 直接给出去重后的 tgid 列表，
     一个静态的 map 就够——用不到 `pid_filter` 的跟随、增删延迟与丢弃计数。
+14. **写接口前先核实调用顺序与生命周期**：模块什么时候被创建、由谁持有、能否重载，都在代码里查得到；
+    先回答"我依赖的那个结果，在调用我这个接口时是否已经成立"，接口往往就只剩一个动作。
+    没查就给"可能不存在 / 可能被替换"加一层兜底，代价是模块里和模块外各存一份同样的数据：
+    加时两处写、删时两处删、重载时还要回放，一致性问题全由调用方承担，而兜底不会被触发。
+    判断标准：为兜底新增的那份状态，能不能由模块自己持有（见第 10 条）；能，就说明不该另建。
 
 新的返工如果暴露了这里没有的判断，提炼成一条追加到本节（附正例/反例）。
 
@@ -529,10 +539,11 @@ Signed-off-by: 你的姓名 <邮箱>
    - `src/monitor.c` 的选项帮助字符串更新（帮助与代码语义强绑定，不可分开提交）
    - `src/Build` 里的 .o 增删
    - 若涉及构建时配置，同步 `build/` 与 `Makefile.config`
-   - **控制粒度**：一个大的实现拆成多个小提交，每个只做一件事（如先抽取公共模块、再迁移使用者、
-     最后加新功能），并且各自可编译、行为正确，便于 review 与 bisect
-   - **能独立使用的改动单独提交**：给 `lib/` 或公共模块加的新接口，不依赖本次功能、别处也能直接用，
-     就单独成一个提交，放在使用它的提交之前
+   - **源码提交始终按最小粒度拆，一个提交只做一件事**：一个大的实现拆成多个小提交（如先抽取公共模块、
+     再迁移使用者、最后加新功能），加一层接口是一个提交，把接口接进某个模块是另一个，各自可编译、
+     行为正确，便于 review 与 bisect。能独立使用的改动（如给 `lib/` 或公共模块加的新接口，不依赖本次功能、
+     别处也能直接用）单独成一个提交，放在使用它的提交之前。宁可多几个提交，也不要把两个模块的改动
+     塞进同一个。
 
 2. **测试提交** — `tests/**` 独立成一个 commit：
    - 新增 `tests/test_*.py`
@@ -552,13 +563,17 @@ Signed-off-by: 你的姓名 <邮箱>
    - `tools/` 下未跟踪的本地实验脚本不要顺手带进 commit，只 `git add` 属于本工具的文件
 
 **其他约定：**
+- **提交首行用被改动模块的名字，不用笼统的功能名**：`trace_helpers:` / `stack_helpers:` / `tep:` / `bpf_event:` /
+  `build:` / `tests:` / `docs:` 等，取实际改的模块或文件；`perf-prof:` 与 `bpf:` 这类大帽子只在确实跨模块时用。
+  改动服务于某个功能、但改的是通用模块，仍按通用模块命名（`bpf_event: ...` 而不是 `bpf: ...`）。
 - **测试暴露源码 bug 时，修补源码要合入到原源码 patch 里，不要另开一个"fix xxx"的补丁**：
   - 若原 patch 是**当前分支最近**的一次源码提交：修改源码 → `git add <文件>` → `git commit --fixup=<原源码 SHA>` → `git rebase -i --autosquash <原源码 SHA>^`。
   - 若原 patch 中间隔了测试或文档 commit：先 stash 掉不相关的工作树改动，再 rebase autosquash。
   - 目的：源码 patch 应始终自洽（可编译、可跑通配套测试），任何后续发现的 bug 都算作原实现不完整，回填到原 commit 才能保证 bisect / review 的语义清晰。
 - 已推送到远端的 commit 不要用 `--amend` / `rebase --autosquash`；本地未推送的可按用户指示合并（参考本仓库 `db231e3` / `475b4a4` 的整理过程）。
 - 用户在 review 时会要求按上面三类拆开，回炉重排比一开始就拆干净成本高。
-- 一个功能可能涉及多次源码/测试/文档提交轮换（本会话 `db231e3 → 475b4a4 → b8a8977 → e07e3e7 → ec4ae9f` 就是范例）——按功能推进的自然节奏来，不是硬性一次三 commit 就结束。
+- 一个功能往往涉及多次源码/测试/文档提交轮换：实现推进中新发现的问题回填到源码提交、补测试、再补文档，
+  按功能推进的自然节奏来，不是硬性一次三 commit 就结束。
 
 ## 相关文档
 

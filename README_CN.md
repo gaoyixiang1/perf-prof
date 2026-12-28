@@ -65,7 +65,19 @@ make V=1
 
 # 清理构建产物
 make clean
+
+# 安装（与卸载），安装的内容与软件包一致
+make install [DESTDIR=root] [BINDIR=/usr/bin]
+make uninstall [DESTDIR=root] [BINDIR=/usr/bin]
 ```
+
+`make install` 安装二进制与 flamegraph.pl、trace2heatmap.pl，traceevent 插件，
+BPF 事件模块目录，`tools/` 下的工具，bash 补全和用户手册，与
+[packages/perf-prof.spec](packages/perf-prof.spec) 一致。插件
+（`/usr/lib64/perf-prof/traceevent/plugins`）与 BPF 事件模块
+（`/usr/lib64/perf-prof/bpf-events`）的目录是 perf-prof 加载它们的地方，固定不变，
+只有 `BINDIR` 可以改。`make uninstall` 删掉装进去的文件，但不含
+`make M=dir install` 装的 BPF 事件模块（它们由 `make M=dir uninstall` 删）。
 
 ### 交叉编译
 
@@ -189,12 +201,14 @@ perf-prof 提供 30+ 专用分析器，按类别组织：
 ### 数据分析
 - **sql** - SQL 聚合分析（基于 SQLite）
 - **top** - 键值统计分析
+- **agg** - 按字段分组，聚合数值的 count/sum/min/avg/p50/p95/p99/max
 - **multi-trace** - 多事件关系分析
 - **syscalls** - 系统调用延迟分析
 - **python** - Python 脚本事件处理
 
 ### 工具类
 - **trace** - 事件跟踪
+- **bpf-print** - BPF 事件轻量跟踪打印（无栈）
 - **list** - 列出 tracepoint 事件
 - **expr** - 表达式测试工具
 - **usdt** - 用户静态定义跟踪
@@ -250,6 +264,9 @@ EVENT: sys:name[/filter/ATTR/ATTR/.../]
        `perf-prof trace -e bpf:name help` 查看字段）。EXPR 是以事件字段为变量的
        C 表达式，在内核态执行：不满足的事件不会送到用户态。只能采样（不能计数），
        `-p/-t` 最多跟踪一个进程，不支持 --cgroups。
+       iterator 源（BPF_TRACE_ITER，如 SEC("iter/task") 的 bpf:iter_demo）在
+       enable 后读一遍所有任务并自行退出；事件属性 period=<时间>（s/ms/us/ns）
+       指定扫描周期，缺省或 0 为单次，>0 时每 period 再读一轮。
 ```
 
 #### 过滤器语法（内核态执行）
@@ -273,12 +290,18 @@ EVENT: sys:name[/filter/ATTR/ATTR/.../]
 stack                     # 启用调用栈
 alias=str                # 事件别名
 max-stack=int            # 最大栈深度
+period=time               # BPF iterator 事件：扫描周期（s/ms/us/ns）；缺省/0：单次
 key=EXPR                 # 事件关联键
 top-by=EXPR              # 排序字段
 comm=EXPR                # 进程名显示
 ptr=EXPR                 # 指针字段
 size=EXPR                # 大小字段
-num=EXPR                 # 数值分布字段
+num=EXPR                 # 聚合的数值（agg）
+groupby=EXPR             # 按数值或字符串分组（agg）
+label=EXPR               # 分组列后面的一列，取每组第一个事件的值（agg）
+orderby=FUNC [asc|desc]  # 分组按聚合函数排序，降序；orderby group|label（agg）
+having=EXPR              # 只输出聚合值、group 和 label 满足 EXPR 的分组，如 count>10&&p99>1000（agg）
+unit=str                 # num 的单位，写进表头：sum(us)（agg）
 ```
 
 ## 帮助系统
@@ -306,10 +329,12 @@ num=EXPR                 # 数值分布字段
 - [multi-trace](docs/profilers/multi-trace.md) - 多事件分析
 - [sql](docs/profilers/sql.md) - SQL 聚合分析
 - [top](docs/profilers/top.md) - 键值统计
+- [agg](docs/profilers/agg.md) - 分组聚合
 - [kmemleak](docs/profilers/kmemleak.md) - 内存泄露检测
 - [kvm-exit](docs/profilers/kvm-exit.md) - KVM 退出分析
 - [blktrace](docs/profilers/blktrace.md) - 块设备 I/O 跟踪
 - [trace](docs/profilers/trace.md) - 事件跟踪
+- [bpf-print](docs/profilers/bpf-print.md) - BPF 事件轻量打印
 - [python](docs/profilers/python.md) - Python 脚本事件处理
 
 ### 高级主题

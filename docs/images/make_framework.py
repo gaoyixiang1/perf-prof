@@ -270,13 +270,13 @@ def framework_svg():
 
     # ---------------- BPF event column ----------------
     # Right-hand column, in two parts: the built-in sources (bpf:sched_rundelay,
-    # bpf:kvm_exit, compiled into the binary) with the expr -> eBPF in-kernel
+    # bpf:iter_demo, compiled into the binary) with the expr -> eBPF in-kernel
     # filter, and the BPF event module flow, which is the optional layer.
     # The attach arrow points left into perf_event: a module is one more
     # perf_event source.
     d.rect(BX, SY, BW, 58, 10, C["p1"], C["violet"], 1.2)
     d.text(BX + 16, SY + 22, "BPF event · built-in", 13, C["violet"], 700)
-    d.text(BX + 16, SY + 39, "bpf:sched_rundelay · bpf:kvm_exit", 10.5, C["tx2"], mono=True)
+    d.text(BX + 16, SY + 39, "sched_rundelay · iter_demo", 10.5, C["tx2"], mono=True)
     d.text(BX + 16, SY + 52, "compiled into the binary", 9.5, C["tx3"])
 
     BY1 = SY + 66
@@ -355,7 +355,7 @@ def framework_svg():
     pcx = gx + 3 * (sw_ + sg) + sw_ / 2
     groups = [
         ("trace", ["trace", "event-care", "usdt"], C["cyan"]),
-        ("count", ["stat", "top", "num-dist", "hrcount", "percpu-stat"], C["green"]),
+        ("count", ["stat", "top", "agg", "hrcount", "percpu-stat"], C["green"]),
         ("latency", ["multi-trace", "syscalls", "rundelay", "nested-trace"], C["amber"]),
         ("sched · cpu", ["task-state", "oncpu", "profile", "cpu-util"], C["blue"]),
         ("memory", ["kmemleak", "kmemprof", "page-faults"], C["pink"]),

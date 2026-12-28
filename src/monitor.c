@@ -98,7 +98,7 @@ struct env env = {0};
 
 static volatile int running = 0;
 
-const char *main_program_version = PROGRAME " 1.12";
+const char *main_program_version = PROGRAME " 1.13";
 
 enum {
     LONG_OPT_start = 500,
@@ -119,7 +119,7 @@ static int workload_prepare(struct workload *workload, char *argv[]);
  *  Parses a string into ns.  The number stored at @ptr is
  *  potentially suffixed with s, ms, us, ns.
  */
-static unsigned long nsparse(const char *ptr, char **retptr)
+unsigned long nsparse(const char *ptr, char **retptr)
 {
     char *endptr;   /* local pointer to end of parsed string */
 
@@ -492,26 +492,13 @@ struct option main_options[] = {
 
 
     OPT_GROUP("PROFILER OPTION:"),
-    OPT_PARSE_NONEG ('e', "event", NULL,    "EVENT,...",        "Event selector. use '"PROGRAME" list' to list available tp and bpf events.\n"
-                                                                "  EVENT,EVENT,...\n"
-                                                                "  EVENT: sys:name[/filter/ATTR/ATTR/.../]\n"
-                                                                "         profiler[/option/ATTR/ATTR/.../]\n"
-                                                                "         kprobe[:module]:fn[+off][/filter/ATTR/ATTR/.../]\n"
-                                                                "         kprobe:0xADDR[/filter/ATTR/ATTR/.../]\n"
-                                                                "         kretprobe[:module]:fn[/filter/ATTR/ATTR/.../]\n"
-                                                                "         kretprobe:0xADDR[/filter/ATTR/ATTR/.../]\n"
-                                                                "         uprobe:BINARY:fn[+off][/filter/ATTR/ATTR/.../]\n"
-                                                                "         uprobe:BINARY:offset[/filter/ATTR/ATTR/.../]\n"
-                                                                "         uretprobe:BINARY:fn[/filter/ATTR/ATTR/.../]\n"
-                                                                "         uretprobe:BINARY:offset[/filter/ATTR/ATTR/.../]\n"
-                                                                "         bpf:name[/EXPR/ATTR/ATTR/.../]\n"
-                                                                "  filter: trace events filter\n"
-                                                                "  EXPR of bpf:name: filter in the kernel, a C expression of its fields\n"
+    OPT_PARSE_NONEG ('e', "event", NULL,    "EVENT,...",        EVENT_HELP
                                                                 "  ATTR:\n"
                                                                 "      stack: sample_type PERF_SAMPLE_CALLCHAIN\n"
                                                                 "      max-stack=int : sample_max_stack\n"
                                                                 "      alias=str: event alias\n"
                                                                 "      batch=N: batch N events before processing, Dflt: use watermark\n"
+                                                                "      period=time: BPF iterator events, scan period; unset or 0: one-shot\n"
                                                                 "      exec=EXPR: a public expression executed by any profiler\n"
                                                                 "      cpus=cpu[-cpu]: attach to a different cpu list.\n"
                                                                 "      top-by=EXPR: add to top, sort by this field\n"
@@ -519,7 +506,6 @@ struct option main_options[] = {
                                                                 "      comm=EXPR: top, show COMM\n"
                                                                 "      ptr=EXPR: kmemleak, ptr field, Dflt: ptr=ptr\n"
                                                                 "      size=EXPR: kmemleak, size field, Dflt: size=bytes_alloc\n"
-                                                                "      num=EXPR: num-dist, num field\n"
                                                                 "      key=EXPR: key for multiple events: top, multi-trace\n"
                                                                 "      printkey=EXPR: Print the key (e.g. printf(\"%d\", key))\n"
                                                                 "      role=EXPR: multi-trace, Bit 0: as event1, Bit 1: as event2.\n"
@@ -533,8 +519,7 @@ struct option main_options[] = {
                                                                 "      pull=chardev: pull events from chardev\n"
                                                                 "      pull=file: pull events from file\n"
                                                                 "      index=field: sql, set the index field to replace the default\n"
-                                                                "  EXPR:\n"
-                                                                "      C expression. See `"PROGRAME" expr -h` for more information."
+                                                                EVENT_HELP_EXPR
                                                                 ),
     OPT_INT_NONEG   ('F',            "freq", &env.freq,                  NULL,  "Profile at this frequency, No profile: 0"),
     OPT_STRDUP_NONEG('k',             "key", &env.key,                  "str",  "Key for series events"),
@@ -594,6 +579,8 @@ struct option main_options[] = {
     OPT_STRDUP_NONEG( 0 ,           "query", &env.query,                "SQL",  "Execute SQL query on collected events"),
     OPT_BOOL_NONEG  ( 0 ,          "verify", &env.verify,                       "Validate SQL virtual table implementation and indexing integrity"),
     OPT_BOOL_NONEG  ( 0 ,            "comm", &env.comm,                         "Show command names"),
+    OPT_INT_NONEG   ( 0 ,           "limit", &env.limit,                  "N",  "agg: Print the first N groups of each event"),
+    OPT_BOOL_NONEG  ( 0 ,            "json", &env.json,                         "Output in JSON, one object per line"),
 
     OPT_END()
 };
@@ -1123,9 +1110,10 @@ static void print_dev(struct prof_dev *dev, int indent)
         dev_printf("wakeup_watermark: %lu\n", dev->order.wakeup_watermark);
         dev_printf("order: unordered %lu fixed %lu\n", dev->order.nr_unordered_events,
                     dev->order.nr_fixed_events);
-        dev_printf("order: lost %lu maybe %lu pause %lu pause_time %lu\n",
+        dev_printf("order: lost %lu maybe %lu pause %lu pause_time %lu open %lu\n",
                     dev->order.nr_lost, dev->order.nr_maybe_lost,
-                    dev->order.nr_maybe_lost_pause, dev->order.maybe_lost_pause_time);
+                    dev->order.nr_maybe_lost_pause, dev->order.maybe_lost_pause_time,
+                    dev->order.nr_lost_open);
         if (dev->order.nr_streams)
             dev_printf("order: stream pause %lu pause_time %lu\n",
                     dev->order.nr_stream_pause, dev->order.stream_pause_time);
@@ -1804,7 +1792,8 @@ static int workload_start(struct workload *workload)
     return 0;
 }
 
-void print_time(FILE *fp)
+// The current time, "%Y-%m-%d %H:%M:%S.usec", as print_time() prints.
+char *time_str(char *buf, size_t size)
 {
     char timebuff[64];
     struct timeval tv;
@@ -1814,7 +1803,15 @@ void print_time(FILE *fp)
     result = localtime(&tv.tv_sec);
     daylight_active = result->tm_isdst;
     strftime(timebuff, sizeof(timebuff), "%Y-%m-%d %H:%M:%S", result);
-    fprintf(fp, "%s.%06u ", timebuff, (unsigned int)tv.tv_usec);
+    snprintf(buf, size, "%s.%06u", timebuff, (unsigned int)tv.tv_usec);
+    return buf;
+}
+
+void print_time(FILE *fp)
+{
+    char buf[80];
+
+    fprintf(fp, "%s ", time_str(buf, sizeof(buf)));
 }
 
 static inline void print_lost_events(struct prof_dev *dev)
@@ -1829,7 +1826,8 @@ static inline void print_lost_events(struct prof_dev *dev)
 void print_lost_fn(struct prof_dev *dev, union perf_event *event, int cpu, int tid)
 {
     struct env *env = dev->env;
-    if (env->exit_n) return;
+    // An open lost range, or closed without a lost. See LOST_END_OPEN.
+    if (env->exit_n || !event->lost.lost) return;
     if (unlikely(env->verbose >= VERBOSE_NOTICE)) {
         print_time(stderr);
         fprintf(stderr, "%s: lost %llu events on %s #%d\n", dev->prof->name, event->lost.lost,
@@ -2307,6 +2305,27 @@ static void prof_dev_drain_mmap(struct prof_dev *dev, struct perf_mmap *map)
         perf_event_handle_mmap(dev, map);
 }
 
+/* Drain the ring buffer the evsel's fds write into, e.g. an iterator evsel. */
+void prof_dev_drain_evsel(struct prof_dev *dev, struct perf_evsel *evsel)
+{
+    struct perf_evsel_fd *pos;
+    struct perf_mmap *map;
+    int cpu;
+    pid_t tid;
+
+    if (!dev || !evsel || !dev->pages)
+        return;
+    pos = perf_evsel__next_fd(evsel, NULL);
+    if (!pos)
+        return;
+    cpu = perf_evsel_fd__cpu(pos);
+    tid = perf_evsel_fd__tid(pos);
+    perf_evlist__for_each_mmap(dev->evlist, map, dev->env->overwrite) {
+        if (perf_mmap__cpu(map) == cpu && perf_mmap__tid(map) == tid)
+            prof_dev_drain_mmap(dev, map);
+    }
+}
+
 /*
  * The thread is gone from the evlist. Its task-bound events are all read
  * already (the reap drained them); the cpu ring buffers may still hold events
@@ -2550,6 +2569,22 @@ int prof_dev_del_thread(struct prof_dev *dev, pid_t pid)
     return 0;
 }
 
+/*
+ * No fd left that keeps the device alive: every task exited, or the last
+ * iterator source removed itself. With --ptrace the workload's first thread
+ * can exit while later threads are still attached; those keep the device via
+ * ptrace_list, the last unlink's unuse() closes it.
+ */
+static void prof_dev_pollfd_check(struct prof_dev *dev)
+{
+    if (dev->nr_pollfd == 0 && !dev->inclose && dev->state != PROF_DEV_STATE_INACTIVE &&
+        list_empty(&dev->ptrace_list)) {
+        if (dev->prof->hangup)
+            dev->prof->hangup(dev);
+        prof_dev_close(dev);
+    }
+}
+
 /* EPOLLHUP: the task of @fd exited. */
 static void prof_dev_hup(struct prof_dev *dev, int fd)
 {
@@ -2558,19 +2593,39 @@ static void prof_dev_hup(struct prof_dev *dev, int fd)
     if (perf_evlist__hup(dev->evlist, fd, &reap) < 0)
         return;
     prof_dev_reap(dev, reap);
+    prof_dev_pollfd_check(dev);
+}
 
-    /*
-     * No fd left that keeps the device alive: every task exited. With
-     * --ptrace the workload's first thread can exit while later threads are
-     * still attached; those keep the device via ptrace_list, the last
-     * unlink's unuse() closes it.
-     */
-    if (dev->nr_pollfd == 0 && !dev->inclose && dev->state != PROF_DEV_STATE_INACTIVE &&
-        list_empty(&dev->ptrace_list)) {
-        if (dev->prof->hangup)
-            dev->prof->hangup(dev);
-        prof_dev_close(dev);
+/*
+ * Remove @evsel from @dev, drain its ring buffer, then close and delete it.
+ * Called by an iterator source at EOF (one-shot). If this leaves no poll fd,
+ * the device closes through the same rule as EPOLLHUP.
+ */
+void prof_dev_close_evsel(struct prof_dev *dev, struct perf_evsel *evsel)
+{
+    const struct perf_evlist_reap *reap;
+    struct tp *tp;
+    int err;
+
+    if (!dev || !evsel)
+        return;
+    if (!prof_dev_get(dev))
+        return;
+    tp = perf_evsel_tp(evsel);
+    err = perf_evlist__del_evsel(dev->evlist, evsel, &reap);
+    if (err) {
+        fprintf(stderr, "%s: failed to remove the event: %s\n",
+                dev->prof->name, strerror(-err));
+        prof_dev_put(dev);
+        return;
     }
+    prof_dev_reap(dev, reap);
+    perf_evsel__close(evsel);
+    perf_evsel__delete(evsel);
+    if (tp)
+        tp->evsel = NULL;
+    prof_dev_pollfd_check(dev);
+    prof_dev_put(dev);
 }
 
 static void perf_event_handle(int fd, unsigned int revents, void *ptr)
@@ -2769,6 +2824,8 @@ struct prof_dev *prof_dev_open_internal(profiler *prof, struct env *env,
     INIT_LIST_HEAD(&dev->forward.source_list);
     INIT_LIST_HEAD(&dev->forward.link_to_target);
     INIT_LIST_HEAD(&dev->ptrace_list);
+    INIT_LIST_HEAD(&dev->enable_hooks);
+    INIT_LIST_HEAD(&dev->disable_hooks);
 
     if (parent) {
         dev->clone = clone;
@@ -3140,6 +3197,7 @@ int prof_dev_enable(struct prof_dev *dev)
     struct prof_dev *child, *tmp;
     struct timespec before_enable, after_enable;
     u64 enable_cost;
+    struct prof_dev_hook *hook, *next_hook;
 
     if (!dev ||
         dev->state == PROF_DEV_STATE_ACTIVE ||
@@ -3177,8 +3235,12 @@ int prof_dev_enable(struct prof_dev *dev)
     if (prof->enabled)
         prof->enabled(dev);
 
-    if (dev->state == PROF_DEV_STATE_ACTIVE)
+    if (dev->state == PROF_DEV_STATE_ACTIVE) {
+        list_for_each_entry_safe(hook, next_hook, &dev->enable_hooks, node)
+            hook->fn(hook);
+
         workload_start(&env->workload);
+    }
 
     prof_dev_put(dev);
 
@@ -3189,6 +3251,7 @@ int prof_dev_disable(struct prof_dev *dev)
 {
     struct perf_evlist *evlist = dev->evlist;
     struct prof_dev *source, *child, *tmp;
+    struct prof_dev_hook *hook, *next_hook;
 
     if (dev->state < PROF_DEV_STATE_ACTIVE)
         return 0;
@@ -3210,6 +3273,9 @@ int prof_dev_disable(struct prof_dev *dev)
     // Disable subsequent interval_handle() calls.
     if (dev->env->interval)
         timer_cancel(&dev->timer);
+
+    list_for_each_entry_safe(hook, next_hook, &dev->disable_hooks, node)
+        hook->fn(hook);
 
     perf_evlist__disable(evlist);
 

@@ -21,6 +21,9 @@ comm=EXPR       # 进程名表达式
 ptr=EXPR        # 指针字段表达式
 size=EXPR       # 大小字段表达式
 num=EXPR        # 数值分布表达式
+groupby=EXPR    # agg 的分组键，值为 char * 时按字符串分组
+label=EXPR      # agg 的分组列后面的一列（每组第一个事件的值，非分组维度），值为 char * 时为字符串
+having=EXPR     # agg 的分组过滤, 变量是 count、sum、min、avg、p50、p95、p99、max、group 和 label，如：having=count>10&&p99>1000
 role=EXPR       # 事件角色表达式
 ```
 
@@ -181,7 +184,7 @@ perf-prof top -e sched:sched_wakeup//key=pid/
 perf-prof kmemleak --alloc kmem:kmalloc//ptr=ptr/size=bytes_alloc/
 
 # 数值计算
-perf-prof num-dist -e 'sched:sched_stat_runtime//num=(runtime/1000)/alias=runtime(us)/'
+perf-prof agg -e 'sched:sched_stat_runtime//num=(runtime/1000)/groupby=comm/unit=us/'
 perf-prof top -e 'sched:sched_stat_runtime//top-by=(runtime/1000)/'
 
 # 位运算

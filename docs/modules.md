@@ -75,6 +75,10 @@ perf-prof 的分析器建立在一组公共模块上：事件的打开与分发�
   - 需要 `PERF_SAMPLE_TIME`；堆的大小按 mmap 数确定，在 mmap 之后初始化。
   - **lost**：不开 order 时 lost 回调的 `lost_start/lost_end` 为 0；开了 order 是一个 evclock 区间。
     只有实现了 `lost` 回调才做丢失预测，可能暂停等待（LOST_WAIT），增加输出延迟。lost 之后的状态正确性由 profiler 自己保证。
+  - **开放的 lost 区间**：`order_drain()` 不等待，读过 lost_start 事件后以 `lost_end == LOST_END_OPEN`、`lost.lost == 0`
+    调用 `lost` 回调；之后同一 cpu/tid、同一 `lost_start` 的 `lost` 回调关闭它（`lost.lost` 可能为 0）。
+    实现 `lost` 回调的 profiler 必须按 cpu/tid 找到开放的区间更新 `end_time`，区间开放期间丢弃 `lost_start` 之后的事件；
+    `lost.lost == 0` 的回调不打印。
   - **stream**：`read_event` 必须正确设置 writable / converted；处理中 unregister 或删除 mmap 只打标记、延迟释放；
     `order_process()` 不可重入，在处理中调用直接返回。
   - `reduce_wakeup_times()` 作用于 open 之前的 attr；子 dev 的水位改为 50%，事件要等 parent flush 才可见。
@@ -170,7 +174,7 @@ perf-prof 的分析器建立在一组公共模块上：事件的打开与分发�
   - `tp_prog_run()` 出错返回 -1，与表达式算出 -1 无法区分；`tp_get_key/role/num()` 把 -1 当 0。
     `tp_new_prog()` 的 prog 由调用者 `expr_destroy()`。
   - 新增 probe 解析路径要遵守出口的约定：`uprobe_path` / `kprobe_func` 非空即已 pin / get，在 `tp_list_new()` 出口统一释放。
-- **内核功能**：tracepoint / ftrace、perf_event。
+- **内核功能**：tracepoint / ftrace、perf_event、eBPF（`bpf_iter/task`）。
 
 ### 2.3 tp_matcher：筛选与指定 cpu / tid 关联的事件
 
@@ -246,19 +250,30 @@ perf-prof 的分析器建立在一组公共模块上：事件的打开与分发�
 - **源码**：`src/bpf_event.c`、`src/bpf_event.h`；构建 `build/Makefile.build`（`%.event.o`）、`src/bpf-skel/bpf_event.tmpl.c`、
   `src/bpf-skel/bpf_event.bpf.h`；事件源：`src/bpf-skel/xxx.bpf.c` + `xxx.h`（事件结构体）+ 可选的 `src/bpf_xxx.c`（用户态 ops）。
 - **能力**：把内置 BPF 程序产生的事件当作 tracepoint 用：`list` / `help` / 补全 / 通配符都能看到；字段与大小从 BTF 读出，
-  `/EXPR/` 是内核态过滤（3.5）；样本经 `PERF_COUNT_SW_BPF_OUTPUT` 进 ring buffer，可与 tracepoint 一起 order、multi-trace、top、num-dist。
+  `/EXPR/` 是内核态过滤（3.5）；样本经 `PERF_COUNT_SW_BPF_OUTPUT` 进 ring buffer，可与 tracepoint 一起 order、multi-trace、top、agg。
+  iterator 源（`SEC("iter/task")`，如 `bpf:iter_demo`）也一样用 `-e`，打开（enable）后读一遍所有任务并自行退出。
   - 两层接口：**源**（`bpf_event_source_*`：find / fields / size / desc / help / print，只读元信息，随进程存在）；
     **实例**（`bpf_event_new` / `_start` / `_free`：每个 tp 一个，自己 open、过滤、prepare、load 并 attach 一份 skeleton）。
   - 写一个新源：`.bpf.c` 里写 `BPF_EVENT_DESC("...")`、名为 `perf_events` 的 `PERF_EVENT_ARRAY` map、`DEFINE_EXPR_FILTER(struct 事件)`，
     用 `perf_output()` 输出整个结构体；`src/bpf-skel/Build` 加 `xxx.event.o`。skeleton 由模板生成，缺 `bpf_event_desc` 或 `perf_events` 编译失败。
     需要源自己的配置（跟踪进程、写 rodata）加 `ops->prepare`；结构体里有通用打印表达不了的内容（采样栈等）加 `ops->print`，`BPF_EVENT_OPS(xxx, &ops)` 注册。
-    范例：`bpf_sched_rundelay.c`（单进程）、`bpf_kvm_exit.c`（prepare + print，与 `bpf:kvm_exit` 分析器共用）。
-  - **模块**：同样的源放在树外，`make M=dir`（`build/Makefile.bpf-event`）编成 `dir/xxx.event.so`，`make M=dir install` 装进默认目录，`make M=dir clean` 连同装进去的同名 `.event.so` 一起删；
+    `bpf-print` 单事件打印走 `ops->print_row`（参数带实例行号 `row`，0 起，iter 源每轮开始重置）；源可在其中自行输出表头、对齐列和额外列，未实现时回退 `ops->print` 或 BTF 通用打印。
+    范例：`bpf_sched_rundelay.c`（单进程）。`bpf_kvm_exit` 分析器不是事件源：它自己 open 同一份
+    skeleton（`kvm_exit.skel.h`），只共用 `bpf_event_scope` / `tp_bpf_scope()`，`kvm_exit_prepare()` 也只给它自己用。
+    写 iterator 源时在 include 前 `#define BPF_EVENT_ITER`（`bpf_event.bpf.h` 设输出 flags 0、`perf_events` 1 项，`bpf_event_output()` 过滤通过且输出成功后再写 1 字节 seq 令牌），
+    程序用 `SEC("iter/task")`、`ctx->task == NULL` 时返回 0、永远 `return 0`，事件结构体放可写内存（普通 `.bss` struct 即可）；
+    范例：`src/bpf-skel/iter_demo.bpf.c` + `iter_demo.h` + `iter_demo.c`。
+  - **模块**：同样的源放在树外，`make M=dir`（`build/Makefile.bpf-event`）编成 `dir/xxx.event.so`，`make M=dir install` 装进默认目录，`make M=dir uninstall` 把它删掉，`make M=dir clean` 只清编译产物；
     `xxx.c` 是可选的 ops，`vmlinux.h` 可换成目标内核的（如 vmf）。第一次查询注册表时从 `$PERF_PROF_BPF_EVENT_PATH` 与
     `/usr/lib64/perf-prof/bpf-events` `dlopen()`，构造函数照常注册，之后与内置源无区别；`help` 多一行 `module:`。
-    模块绑定 perf-prof 导出的 libbpf 与两个注册函数（链接时的 version script：`perf-prof.map`、`lib/bpf/libbpf.map`），不自带。
-    以后要导出给模块的函数加进 `perf-prof.map` 的新版本节点。没有源码时装 `perf-prof-devel`，
-    `make -C /usr/lib64/perf-prof/build M=$PWD`（`make devel-install` 生成，`build/Makefile.devel`；装的就是根目录的 `Makefile`）。设计见
+    模块绑定 perf-prof 导出的 libbpf 与两个注册函数，不自带：链接时每个库一份 `--dynamic-list`
+    （`perf-prof-dynamic-list`；`libbpf-dynamic-list` 由 `Build.bin` 从 `lib/bpf/libbpf.map` 生成），导出的符号不带版本。
+    以后要导出给模块的函数加进 `perf-prof-dynamic-list`，并评估是否纳入 `BPF_EVENT_ABI`。
+    不要改回 `--export-dynamic` + 带 `local: *` 的 version script：静态链接的 rpmalloc 的 `malloc` 会被隐藏、
+    `free` 带上版本，libc 仍用 glibc 分配而 perf-prof 用 rpmalloc 释放，`list bpf:` 时 `scandir()` 的结果就会崩溃。没有源码时装 `perf-prof-devel`，
+    `make -C /usr/lib64/perf-prof/build M=$PWD`（`make devel-install` 生成，`build/Makefile.devel`；装的就是根目录的 `Makefile`）。
+    源码树里 `make install`（`build/Makefile.install`，RPM 的 `%install` 也调它）建好模块加载用的
+    `/usr/lib64/perf-prof/bpf-events`，但 `make uninstall` 不删 `make M=dir install` 装进去的模块（由 `make M=dir uninstall` 删）。设计见
     [plans/2026-11-27-bpf-event-module-design.md](plans/2026-11-27-bpf-event-module-design.md)。
 - **注意事项**：
   - **模块的 ABI**：`BPF_EVENT_ABI` 覆盖 `struct bpf_event_skel` / `bpf_event_ops` / `bpf_event_scope` 与两个注册函数，
@@ -272,11 +287,26 @@ perf-prof 的分析器建立在一组公共模块上：事件的打开与分发�
     多个进程时源自行决定（现有两个源都拒绝）。`--cgroups` 被拒绝，`--exclude-*` 提示不生效（BPF 程序对所有任务运行）。
   - **启动顺序**：`prof_dev_bpf_start()` 在 `perf_evlist__open()` 之后、`prof->filter()` 之前，此时才 load 并把 fd 放进 map；
     用户态过滤器先编译，BPF 后端失败（如旧内核的有符号除法）时事件不带内核过滤器重新启动，并退到用户态过滤（`tp->ftrace_filter`）。
+  - **iterator 源**：`source_parse()` 只按 `bpf_program__expected_attach_type() == BPF_TRACE_ITER` 识别，要求只有一个 iter 程序、
+    `perf_events` `max_entries == 1`。evsel 是绑定到 `bpf_event.c` 全局单例读线程（首次 iter 源 `bpf_event_new()` 创建）的单个 per-task 事件，
+    `-C` 不决定绑定，scope 仍传给 `ops->prepare()`；`bpf_event_new()` 强制 `wakeup_events=1`、`watermark=0`，map 只写 key 0。
+    `bpf_event_start()` 成功后把内嵌的 `iter_start_hook` / `iter_stop_hook` 挂到 `dev->enable_hooks` / `disable_hooks`，
+    `prof_dev_enable()` / `prof_dev_disable()` 执行钩子：enable 后 `bpf_iter_create()` 并提交读任务，disable 时撤回在读任务并关 iter fd。
+    读线程一次只做一个读任务，`read(iter_fd, tokbuf, K)` 的令牌数
+    `K = min(4096, dev->pages * page_size / (header + perf_sample_max_size + 64))`（`bpf_event_iter_chunk()`）；完成后写 notify eventfd，
+    主线程回调先 `prof_dev_drain_evsel()` 排空该 evsel 的 ring 再提交下一批。单次源（缺省或 `period=0`）EOF 时关闭自己的 fd/link/BPF 对象并
+    `prof_dev_close_evsel()`：同 dev 还有其它 poll fd 时 dev 不关，`nr_pollfd` 归 0 才由框架关闭。事件 ATTR `period=<时间>`（s/ms/us/ns，缺省 ns）
+    只对 iter 源有效（解析在 `tep.c`，对其它事件报错）；`period > 0` 为周期源：每轮 EOF 后关本轮 iter fd、
+    保留 link/skel/evsel/ring，用内嵌 `struct timer`（oneshot，从上一轮 EOF 起算）到期新建 iter fd 读下一轮，disable 时取消定时。每轮开始（`bpf_event_iter_round_start()`）把该实例的下一行号 `next_row` 清零，供 `ops->print_row` 判断批次开头；`bpf_event_free()` 摘钩子、取消读、释放资源，只由 `tp_list_free()` 调用一次。
   - **样本头的 comm / pid 是运行 BPF 程序的任务**，不一定是事件描述的任务；要给用户看的任务写在结构体里。
+  - **JIT 函数的符号**：`tp_bpf_start()` 启动后调 `bpf_event_ksyms()`，把每个已 attach 程序的 JIT 函数（`bpf_prog_<tag>_<name>`，
+    地址与名字取自 `BPF_OBJ_GET_INFO_BY_FD`）交给 `global_ksyms_add_dyn()` 登记，`tp_list_free()` 时注销。内核符号在 init
+    打开栈时就已读进 `/proc/kallsyms` 快照，不登记的话 callchain 经过这些程序会落到最近的静态符号（通常是别的进程的 BPF 程序）。
+    取不到地址（无 JIT、`kptr_restrict`）时不登记。
   - 不支持：`push=` / `pull=`、`prof_dev_replace_filter()`。
   - **python / sql 按字段访问**：字段一律经 `tep__event_fields(tp->id)` 取（BTF），不要用 `tep_find_event()`——BPF 事件不在 tep 里。
     raw 没有 trace_entry，读 `common_*` 会读到结构体的前 8 字节；要区分 `char[]`（文本）与 `u8[]`（字节）看 `is_string`（第 4 节）。
-  - `tp_print_event()` 对 BPF 事件走源的 `ops->print`，没有则按 BTF 通用打印（标量、枚举名、char 数组为字符串）；它的 `tid` 参数是样本的 tid。
+  - `tp_print_event()` 对 BPF 事件走源的 `ops->print`，没有则按 BTF 通用打印（标量、枚举名、char 数组为字符串）；它的 `tid` 参数是样本的 tid。`bpf-print` 单事件走 `bpf_event_print_row()`，优先 `ops->print_row(data, size, row)`，否则同样回退 `ops->print` / BTF 通用打印；多事件带事件名前缀，走 `bpf_event_source_print()`。
   - 事件 id 是 tep 之外的伪 id（从 `BPF_EVENT_BASE` 起），用 `tp_is_bpf()` 判断，不要拿去查 tep。
 - **内核功能**：eBPF（4.1）、perf_event。
 
@@ -353,8 +383,12 @@ perf-prof 的分析器建立在一组公共模块上：事件的打开与分发�
   `global_var_declare.is_string` 标记文本型 `char` 数组（与 `u8` 数组区分，供 python 的 str/bytes、sql 的 TEXT/BLOB 使用），
   只有 BPF 事件的字段（`bpf_expr_filter_fields()`，按 BTF 类型名 `char`）会设置；tracepoint 字段恒为 false，
   它们的字符串属性仍从 libtraceevent 读（`tep__string_field_as_binary()`）。表达式编译器不看这一位。
+  `expr_prog.ret_string` 记录表达式的值是否为 `char *`（char 数组字段、字符串字面量、`ksymbol()` 等返回字符串的函数），
+  调用者据此把 `expr_run()` 的值当作字符串，如 agg 的 `groupby=` 按字符串或数值分组。
 - **注意事项**：
   - 编译器用全局状态与 `setjmp`，**不可重入、不能多线程**。
+  - `ret_string` 的字符串指向 prog 的 data（字段）、字面量或函数的静态缓冲，下一次 run 就可能被覆盖，要保存须复制。
+    `u8` 数组也是 `char *`（不看 `is_string`）。
   - 每个 prog 只有一块 data：先 load 再 run，同一个 prog 不能在嵌套回调里交叉 load / run。
   - data 的大小按声明字段的最大偏移向上取整到 256 字节，变长 raw 超出时 load 失败。
   - 引用了 `ksymbol()` / `comm_get()` 的 prog 持有符号表 / global_comm 引用直到 `expr_destroy()`；
@@ -385,10 +419,11 @@ perf-prof 的分析器建立在一组公共模块上：事件的打开与分发�
 
 ### 5.2 comm：pid → 进程名
 
-- **源码**：`src/comm.c`、`src/monitor.h`
+- **源码**：`src/comm.c`、`src/comm_bpf.c`、`src/bpf-skel/task_comm.bpf.c`、`src/bpf-skel/task_comm.h`、`src/monitor.h`
 - **能力**：全局的 pid → comm 表，跟踪进程创建、改名、释放；释放时通知注册者。
 - **注意事项**：
-  - `global_comm_ref()` / `unref()` 配对；第一次 ref 打开一个 comm 设备并扫描整个 /proc，开销大。`tep__ref()` 隐式 ref 一次。
+  - `global_comm_ref()` / `unref()` 配对；第一次 ref 打开一个 comm 设备并扫描所有任务（`comm_enabled()`），开销大。`tep__ref()` 隐式 ref 一次。
+  - 初始扫描优先用 BPF：`comm_bpf_scan()` 加载 `iter/task` 程序（`src/bpf-skel/task_comm.bpf.c`），通过迭代器 fd 读出每个任务的 tid 与 comm；需要内核 v5.8+ 与 BTF。attach 出的 link pin 在 `/sys/fs/bpf/perf-prof/task_comm`，之后的命令直接打开 pin 读迭代器，不再加载 BPF 程序（pin 失效时重建）。BPF 不可用（未编 `CONFIG_LIBBPF`、内核过旧、加载/attach 失败）时回退到读 `/proc`。v5.8 以下即使 BPF 扫描成功也要继续遍历 `/proc`（低版本 backport 的 `iter/task` 可能漏任务），扫描时已有 tid 的条目跳过 `get_comm()`。
   - `global_comm_get()` 返回内部节点的指针，**不能保存**（进程退出后被回收）；要长期保存就复制，或用 `unique_string()`。
   - 查不到 pid 时会同步 flush comm 设备：在 sample 回调里调用有重入与延迟开销。
   - exec 不更新 comm，需要时 `global_comm_flush(pid)` 标记为过期。
@@ -414,7 +449,9 @@ perf-prof 的分析器建立在一组公共模块上：事件的打开与分发�
 - **源码**：`src/latency_helpers.c`、`src/latency_helpers.h`、`lib/tdigest.c`
 - **能力**：按 (instance, key) 统计延迟的次数、总和、最小、最大，可选 tdigest 分位。
 - **注意事项**：
-  - **`latency_dist_print()` / `print_sorted()` 打印的同时删除节点**，打印一次即清空。
+  - **`latency_dist_print()` / `print_sorted()` / `print_cmp()` 打印的同时删除节点**，打印一次即清空。
+    `print_sorted()` 按 instance、sum 降序；`print_cmp()` 按调用者的比较函数，比较为相等的再按 instance、key 排，
+    比较函数里读 tdigest 分位开销不小，可缓存到 extra（agg 的做法）。
   - 分位模式每个节点一个 tdigest、每次 input 都插入，内存与 CPU 开销明显。
   - extra 区域删除节点时直接 free，不能放需要释放的指针。
   - 有引用计数（`latency_dist_ref()` / `free()`）。
@@ -457,11 +494,14 @@ perf-prof 的分析器建立在一组公共模块上：事件的打开与分发�
 ### 7.1 符号解析
 
 - **源码**：`src/trace_helpers.c`、`src/trace_helpers.h`、`src/stack_helpers.c`、`src/misc.c`
-- **能力**：内核符号（kallsyms，含 BPF JIT 等动态符号）、进程符号（按 pid 加载 ELF / dso，带缓存）、文件偏移、
+- **能力**：内核符号（kallsyms，含 BPF JIT 等晚出现的动态符号）、进程符号（按 pid 加载 ELF / dso，带缓存）、文件偏移、
   MiniDebugInfo、demangle；块设备分区。
 - **注意事项**：
-  - `ksyms_get/put()`、`function_resolver_ref/unref()`、`callchain_ctx_new/free()` 共用全局引用计数，
+  - `global_ksyms_get/put()`、`function_resolver_ref/unref()`、`callchain_ctx_new/free()` 共用全局引用计数，
     返回的符号只在持有引用期间有效。
+  - `global_ksyms_add_dyn()/global_ksyms_del_dyn()` 给已加载的 kallsyms 补上晚出现的符号（如运行中加载的 BPF JIT 函数），
+    查找时先于静态符号、按 `[addr, addr + len]` 覆盖。符号表没加载时是空操作——那时没人解析内核地址，
+    而第一次加载会读到这些符号（见 2.8）。
   - **进程符号在第一次查询时对 /proc/pid/maps 做快照**，之后 dlopen 的库解析不到；进程已退出时加载失败且不缓存，
     每次查询都重读 /proc。按 pid 回收依赖 comm 的回收（需要有人持有 global_comm）。
   - `syms__file_offset()` 批量调用前 `syms__file_pin()`、用完 `unpin()`（同一字符串），否则每次都重新解析 ELF；

@@ -30,7 +30,8 @@
  * and the same bpf_event.tmpl.c into dir/xxx.event.so (build/Makefile.bpf-event),
  * loaded with dlopen() the first time the registry is queried. Its
  * constructors register it just as above; libbpf and the two register
- * functions are exported to it by perf-prof (perf-prof.map, lib/bpf/libbpf.map).
+ * functions are exported to it by perf-prof (perf-prof-dynamic-list, and
+ * lib/bpf/libbpf.map as a dynamic list in Build.bin).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,23 +41,27 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/stat.h>
+#include <sys/eventfd.h>
+#include <sys/syscall.h>
 #include <pwd.h>
 #include <grp.h>
 #include <monitor.h>
 #include <expr.h>
 #include <bpf_event.h>
 
-#ifdef CONFIG_LIBBPF
-
 #include <bpf/libbpf.h>
 #include <bpf/btf.h>
+#include <bpf/bpf.h>
+#include <linux/bpf_disasm.h>
 #include <perf/evsel.h>
 #include <perf/cpumap.h>
 #include <perf/threadmap.h>
 #include <bpf_expr_filter.h>
 #include <bpf-skel/bpf_event.bpf.h>
 
+/* ---- structures ---- */
 #define BPF_EVENT_MODULE_SUFFIX ".event.so"
 
 struct bpf_event_source {
@@ -69,6 +74,7 @@ struct bpf_event_source {
     /* Parsed on first use, kept until exit. */
     bool parsed;
     int err;
+    bool iter;                          /* a BPF iterator source (BPF_TRACE_ITER) */
     void *s;                            /* opened, never loaded: owns the BTF */
     struct btf *btf;
     int type_id;                        /* the event struct */
@@ -95,6 +101,57 @@ struct bpf_event {
     struct bpf_event_scope scope;       /* own copy: cpus and tgids copied */
     struct perf_evsel *evsel;           /* not owned, see bpf_event_new() */
     void *s;                            /* the skeleton, once started */
+    struct prof_dev *dev;               /* the device this event belongs to */
+    u64 iter_period;                    /* iter source: ns; 0 = one-shot, >0 = periodic */
+    u64 next_row;                       /* simple format: row of the next event printed */
+
+    /* Iterator source state, owned by the module's reader worker. */
+    struct bpf_link *iter_link;
+    int iter_fd;
+    int iter_state;                     /* enum bpf_iter_read_state */
+    int iter_result;                    /* bytes read, or negative errno */
+    size_t iter_k;                      /* token bytes requested per read */
+    char *iter_tokbuf;
+    bool iter_stopped;
+    bool iter_closed;
+    struct list_head iter_node;         /* worker ready/done list */
+    struct timer iter_timer;            /* periodic source: delay to the next round */
+    bool iter_timer_inited;
+    struct prof_dev_hook iter_start_hook;   /* prof_dev enable hook */
+    struct prof_dev_hook iter_stop_hook;    /* prof_dev disable hook */
+};
+
+enum bpf_iter_read_state {
+    ITER_READ_IDLE = 0,
+    ITER_READ_QUEUED,                   /* on worker.ready */
+    ITER_READ_RUNNING,                  /* the worker is in read() */
+    ITER_READ_DONE,                     /* on worker.done */
+};
+
+/*
+ * The one iterator reader thread of the process. Created by the first iter
+ * bpf_event_new() (a per-task evsel needs its tid before perf_evlist__open())
+ * and kept until exit. The worker only does read(); the main thread submits
+ * reads and handles their completions through the notify eventfd.
+ */
+struct bpf_iter_worker {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    pid_t tid;
+    bool tid_ready;
+    bool started;
+    int notify_fd;
+    struct list_head ready;             /* ITER_READ_QUEUED */
+    struct list_head done;              /* ITER_READ_DONE */
+    struct bpf_event *in_flight;        /* ITER_READ_RUNNING, at most one globally */
+    bool release;                       /* main thread processed the completion */
+};
+
+static struct bpf_iter_worker iter_worker = {
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .cond = PTHREAD_COND_INITIALIZER,
+    .notify_fd = -1,
 };
 
 static struct bpf_event_source *sources;
@@ -105,6 +162,7 @@ static const char *loading;
 
 static struct bpf_event_source *source_lookup(const char *name);
 
+/* ---- registration ---- */
 static bool abi_ok(const char *name, int abi)
 {
     if (abi == BPF_EVENT_ABI)
@@ -166,6 +224,7 @@ static struct bpf_event_source *source_lookup(const char *name)
     return NULL;
 }
 
+/* ---- modules ---- */
 /*
  * All constructors have run by the time anyone queries the registry. The ops
  * of a module only go to its own sources, not to perf-prof's or another's.
@@ -350,6 +409,7 @@ static void load_modules(void)
     load_dir(BPF_EVENT_DIR, true);
 }
 
+/* ---- bpf_event_source ---- */
 struct bpf_event_source *bpf_event_source_find(const char *name)
 {
     load_modules();
@@ -372,6 +432,8 @@ const char *bpf_event_source_name(struct bpf_event_source *src)
 static int source_parse(struct bpf_event_source *src)
 {
     struct bpf_object *obj;
+    struct bpf_program *prog;
+    int nr_iter = 0;
 
     if (src->parsed)
         return src->err;
@@ -385,6 +447,31 @@ static int source_parse(struct bpf_event_source *src)
     }
     obj = src->skel->obj(src->s);
     src->desc = src->skel->desc(src->s);
+
+    /*
+     * An iterator source is recognized only by the program's expected attach
+     * type, which libbpf sets from the "iter+" section definition when the
+     * object is opened (no load needed).
+     */
+    bpf_object__for_each_program(prog, obj) {
+        if (bpf_program__expected_attach_type(prog) == BPF_TRACE_ITER)
+            nr_iter++;
+    }
+    if (nr_iter > 1) {
+        fprintf(stderr, "bpf:%s: an iterator source can have only one iterator program\n",
+                src->name);
+        return -1;
+    }
+    src->iter = nr_iter == 1;
+    if (src->iter) {
+        struct bpf_map *map = src->skel->perf_events(src->s);
+
+        if (!map || bpf_map__max_entries(map) != 1) {
+            fprintf(stderr, "bpf:%s: an iterator source's perf_events map must have max_entries 1\n",
+                    src->name);
+            return -1;
+        }
+    }
 
     src->type_id = bpf_expr_filter_event_id(obj);
     if (src->type_id < 0)
@@ -447,6 +534,13 @@ int bpf_event_source_size(struct bpf_event_source *src)
 const char *bpf_event_source_desc(struct bpf_event_source *src)
 {
     return source_parse(src) < 0 || !src->desc ? "" : src->desc;
+}
+
+bool bpf_event_source_is_iter(struct bpf_event_source *src)
+{
+    if (!src || source_parse(src) < 0)
+        return false;
+    return src->iter;
 }
 
 static bool field_accessible(struct bpf_event_source *src, const char *name)
@@ -560,6 +654,7 @@ void bpf_event_source_print(struct bpf_event_source *src, const void *data, int 
 {
     const struct btf_type *st;
     const struct btf_member *m;
+    bool first = true;
     int i;
 
     if (source_parse(src) < 0) {
@@ -591,7 +686,9 @@ void bpf_event_source_print(struct bpf_event_source *src, const void *data, int 
         if (btf_is_int(t) || btf_is_enum(t)) {
             if (msize != 1 && msize != 2 && msize != 4 && msize != 8)
                 continue;
-            printf(" %s=", name);
+            if (!first) printf(" ");
+            first = false;
+            printf("%s=", name);
             print_scalar(src, t, p, msize);
             continue;
         }
@@ -605,11 +702,14 @@ void bpf_event_source_print(struct bpf_event_source *src, const void *data, int 
             (esize != 1 && esize != 2 && esize != 4 && esize != 8))
             continue;
         n = msize / esize;
+
+        if (!first) printf(" ");
+        first = false;
         if (is_char(src, elem)) {
-            printf(" %s=%.*s", name, (int)strnlen(p, n), (const char *)p);
+            printf("%s=%.*s", name, (int)strnlen(p, n), (const char *)p);
             continue;
         }
-        printf(" %s={", name);
+        printf("%s={", name);
         for (j = 0; j < n; j++) {
             if (j)
                 printf(",");
@@ -620,11 +720,435 @@ void bpf_event_source_print(struct bpf_event_source *src, const void *data, int 
     printf("\n");
 }
 
-/* ---- instances ---- */
+/* ---- bpf_event_iter ---- */
+/*
+ * Iterator reader worker.
+ *
+ * A read(iter_fd, tokbuf, K) executes the iter program synchronously, writing
+ * one event per output into the per-task evsel's ring buffer and one token
+ * byte into the seq file; it returns once K tokens (or EOF) are reached.
+ * Kernel constraint: bpf_seq_read() in kernel/bpf/bpf_iter.c breaks when
+ * seq->count >= size, returns -EAGAIN after MAX_ITER_OBJECTS (e679654a704e,
+ * in v5.9) without output, and returns 0 at the end. The token keeps a read
+ * bounded by the ring buffer's capacity, and retrying -EAGAIN/-EINTR resumes
+ * the same iteration (v5.8 onwards).
+ *
+ * At most one read is in flight in the whole process. The main thread
+ * processes each completion (draining the ring buffer first) before it
+ * submits the next read.
+ */
 
-struct bpf_event *bpf_event_new(struct bpf_event_source *src, const struct bpf_event_scope *scope,
-                                const struct perf_event_attr *tmpl)
+static size_t bpf_event_iter_chunk(struct bpf_event *ev)
 {
+    struct perf_evsel *evsel = ev->evsel;
+    long page_size = sysconf(_SC_PAGESIZE);
+    long pages, bytes, k;
+    int max_record;
+
+    if (page_size <= 0)
+        page_size = 4096;
+    /*
+     * Bound one read to the ring buffer's capacity: a batch of K events plus
+     * the perf record headers must fit, or events are lost before the main
+     * thread drains them. 4096 also fits the v5.8 4K seq buffer (32K since
+     * af65320948b8, in v5.10).
+     */
+    max_record = sizeof(struct perf_event_header) +
+                 perf_sample_max_size(evsel) + 64;
+    pages = ev->dev ? ev->dev->pages : 0;
+    if (pages <= 0)
+        pages = 1;
+    bytes = pages * page_size;
+    k = bytes / max_record;
+    if (k < 1)
+        k = 1;
+    if (k > 4096)
+        k = 4096;
+    return (size_t)k;
+}
+
+static void bpf_event_iter_close(struct bpf_event *ev)
+{
+    if (ev->iter_closed)
+        return;
+    ev->iter_closed = true;
+    ev->iter_stopped = true;
+    if (ev->iter_fd >= 0) {
+        close(ev->iter_fd);
+        ev->iter_fd = -1;
+    }
+    if (ev->iter_link) {
+        bpf_link__destroy(ev->iter_link);
+        ev->iter_link = NULL;
+    }
+    if (ev->s) {
+        ev->src->skel->destroy(ev->s);
+        ev->s = NULL;
+    }
+}
+
+static void iter_worker_submit(struct bpf_event *ev)
+{
+    pthread_mutex_lock(&iter_worker.lock);
+    ev->iter_state = ITER_READ_QUEUED;
+    list_add_tail(&ev->iter_node, &iter_worker.ready);
+    pthread_cond_signal(&iter_worker.cond);
+    pthread_mutex_unlock(&iter_worker.lock);
+}
+
+static void iter_worker_release(void)
+{
+    pthread_mutex_lock(&iter_worker.lock);
+    iter_worker.release = true;
+    pthread_cond_broadcast(&iter_worker.cond);
+    pthread_mutex_unlock(&iter_worker.lock);
+}
+
+/* Withdraw @ev from the worker: drop it if queued, wait out a read in flight. */
+static void iter_worker_cancel(struct bpf_event *ev)
+{
+    pthread_mutex_lock(&iter_worker.lock);
+    if (ev->iter_state == ITER_READ_RUNNING) {
+        while (ev->iter_state == ITER_READ_RUNNING)
+            pthread_cond_wait(&iter_worker.cond, &iter_worker.lock);
+    }
+    if (ev->iter_state == ITER_READ_QUEUED) {
+        list_del_init(&ev->iter_node);
+        ev->iter_state = ITER_READ_IDLE;
+    } else if (ev->iter_state == ITER_READ_DONE) {
+        list_del_init(&ev->iter_node);
+        ev->iter_state = ITER_READ_IDLE;
+        /* The worker is waiting for the main thread to consume this completion. */
+        iter_worker.release = true;
+        pthread_cond_broadcast(&iter_worker.cond);
+    }
+    pthread_mutex_unlock(&iter_worker.lock);
+}
+
+static void bpf_event_iter_complete(struct bpf_event *ev, int ret)
+{
+    struct prof_dev *dev = ev->dev;
+
+    if (!dev || !prof_dev_get(dev))
+        return;
+
+    if (ret > 0) {
+        /* Deliver the events of this batch before the next read. */
+        if (ev->evsel)
+            prof_dev_drain_evsel(dev, ev->evsel);
+        if (!ev->iter_stopped && !ev->iter_closed && ev->iter_fd >= 0 &&
+            !dev->inclose && dev->state != PROF_DEV_STATE_EXIT)
+            iter_worker_submit(ev);
+        prof_dev_put(dev);
+        return;
+    }
+
+    if (ret < 0)
+        fprintf(stderr, "bpf:%s: iterator read failed: %s\n",
+                ev->src->name, strerror(-ret));
+
+    if (ev->iter_period == 0) {
+        /*
+         * One-shot: EOF closes the event's own resources, then the evsel is
+         * removed. prof_dev_close_evsel() may synchronously close the device
+         * and free @ev (prof_dev_close -> tp_list_free -> bpf_event_free), so
+         * do not touch @ev after it.
+         */
+        struct perf_evsel *evsel = ev->evsel;
+
+        ev->evsel = NULL;
+        bpf_event_iter_close(ev);
+        if (evsel)
+            prof_dev_close_evsel(dev, evsel);
+    } else if (ret == 0) {
+        /*
+         * Periodic: EOF only ends this round. The iter fd cannot be rewound
+         * (no llseek, no poll), so close it and keep the link, skeleton,
+         * evsel and ring; the timer opens a new one after the period.
+         */
+        if (ev->iter_fd >= 0) {
+            close(ev->iter_fd);
+            ev->iter_fd = -1;
+        }
+        if (!ev->iter_stopped && !ev->iter_closed && ev->iter_timer_inited &&
+            !dev->inclose && dev->state == PROF_DEV_STATE_ACTIVE) {
+            if (timer_start(&ev->iter_timer, ev->iter_period, true) < 0) {
+                fprintf(stderr, "bpf:%s: failed to arm the iterator timer: %s\n",
+                        ev->src->name, strerror(errno));
+                ev->iter_stopped = true;
+            }
+        }
+    } else {
+        /*
+         * A failed read ends a periodic source; disable/enable starts it
+         * again. Close this round's fd so the next round starts clean.
+         */
+        ev->iter_stopped = true;
+        if (ev->iter_fd >= 0) {
+            close(ev->iter_fd);
+            ev->iter_fd = -1;
+        }
+    }
+    prof_dev_put(dev);
+}
+
+static void bpf_event_iter_notify(int fd, unsigned int revents, void *ptr)
+{
+    uint64_t val;
+    struct bpf_event *ev;
+    int ret;
+
+    while (read(fd, &val, sizeof(val)) > 0)
+        ;
+
+    pthread_mutex_lock(&iter_worker.lock);
+    if (list_empty(&iter_worker.done)) {
+        pthread_mutex_unlock(&iter_worker.lock);
+        return;
+    }
+    ev = list_first_entry(&iter_worker.done, struct bpf_event, iter_node);
+    list_del_init(&ev->iter_node);
+    ret = ev->iter_result;
+    ev->iter_state = ITER_READ_IDLE;
+    pthread_mutex_unlock(&iter_worker.lock);
+
+    bpf_event_iter_complete(ev, ret);
+    iter_worker_release();
+}
+
+static void *bpf_iter_worker_fn(void *arg)
+{
+    struct bpf_iter_worker *w = &iter_worker;
+
+    pthread_detach(pthread_self());
+    pthread_mutex_lock(&w->lock);
+    w->tid = (pid_t)syscall(SYS_gettid);
+    w->tid_ready = true;
+    pthread_cond_broadcast(&w->cond);
+
+    for (;;) {
+        struct bpf_event *ev;
+        char *buf;
+        size_t k;
+        int fd;
+        ssize_t ret;
+
+        while (list_empty(&w->ready))
+            pthread_cond_wait(&w->cond, &w->lock);
+        ev = list_first_entry(&w->ready, struct bpf_event, iter_node);
+        list_del_init(&ev->iter_node);
+        ev->iter_state = ITER_READ_RUNNING;
+        w->in_flight = ev;
+        fd = ev->iter_fd;
+        buf = ev->iter_tokbuf;
+        k = ev->iter_k;
+        pthread_mutex_unlock(&w->lock);
+
+        do {
+            ret = read(fd, buf, k);
+        } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+
+        pthread_mutex_lock(&w->lock);
+        w->in_flight = NULL;
+        ev->iter_result = ret < 0 ? -errno : (int)ret;
+        ev->iter_state = ITER_READ_DONE;
+        list_add_tail(&ev->iter_node, &w->done);
+        w->release = false;
+        pthread_cond_broadcast(&w->cond);
+        pthread_mutex_unlock(&w->lock);
+
+        if (w->notify_fd >= 0) {
+            uint64_t one = 1;
+            ssize_t n = write(w->notify_fd, &one, sizeof(one));
+            (void)n;
+        }
+
+        /*
+         * At most one read is in flight: wait until the main thread has
+         * drained its ring buffer and consumed this completion.
+         */
+        pthread_mutex_lock(&w->lock);
+        while (!w->release)
+            pthread_cond_wait(&w->cond, &w->lock);
+        w->release = false;
+        pthread_mutex_unlock(&w->lock);
+    }
+    return NULL;
+}
+
+/* Make sure the reader thread exists; the first iter event needs its tid. */
+static int iter_worker_ensure(void)
+{
+    int err;
+
+    if (iter_worker.started)
+        return 0;
+    if (iter_worker.notify_fd < 0) {
+        iter_worker.notify_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (iter_worker.notify_fd < 0)
+            return -errno;
+        err = main_epoll_add(iter_worker.notify_fd, EPOLLIN, NULL,
+                             bpf_event_iter_notify);
+        if (err < 0) {
+            close(iter_worker.notify_fd);
+            iter_worker.notify_fd = -1;
+            return err;
+        }
+    }
+    INIT_LIST_HEAD(&iter_worker.ready);
+    INIT_LIST_HEAD(&iter_worker.done);
+    err = pthread_create(&iter_worker.thread, NULL, bpf_iter_worker_fn, NULL);
+    if (err) {
+        fprintf(stderr, "bpf: failed to create the iterator reader thread: %s\n",
+                strerror(err));
+        return -err;
+    }
+    pthread_mutex_lock(&iter_worker.lock);
+    while (!iter_worker.tid_ready)
+        pthread_cond_wait(&iter_worker.cond, &iter_worker.lock);
+    pthread_mutex_unlock(&iter_worker.lock);
+    iter_worker.started = true;
+    return 0;
+}
+
+/* Iterator sources: attach the single iter program directly, not via skel->attach(). */
+static int bpf_event_attach_iter(struct bpf_event *ev)
+{
+    struct bpf_object *obj = ev->src->skel->obj(ev->s);
+    struct bpf_program *prog;
+
+    bpf_object__for_each_program(prog, obj) {
+        struct bpf_link *link;
+        long lerr;
+
+        if (bpf_program__expected_attach_type(prog) != BPF_TRACE_ITER)
+            continue;
+        link = bpf_program__attach_iter(prog, NULL);
+        lerr = libbpf_get_error(link);
+        if (lerr) {
+            fprintf(stderr, "bpf:%s: failed to attach the iterator: %s\n",
+                    ev->src->name, strerror((int)-lerr));
+            return (int)lerr;
+        }
+        ev->iter_link = link;
+        return 0;
+    }
+    fprintf(stderr, "bpf:%s: no iterator program found\n", ev->src->name);
+    return -EINVAL;
+}
+
+static int bpf_event_iter_round_start(struct bpf_event *ev)
+{
+    size_t k;
+    int fd, link_fd;
+
+    if (ev->iter_closed || ev->iter_stopped)
+        return 0;
+    if (!ev->s || !ev->iter_link)
+        return 0;
+    if (ev->iter_fd >= 0)
+        return 0;
+
+    link_fd = bpf_link__fd(ev->iter_link);
+    if (link_fd < 0)
+        return 0;
+    fd = bpf_iter_create(link_fd);
+    if (fd < 0) {
+        fprintf(stderr, "bpf:%s: failed to create the iterator: %s\n",
+                ev->src->name, strerror(-fd));
+        return fd;
+    }
+
+    k = bpf_event_iter_chunk(ev);
+    if (!ev->iter_tokbuf || ev->iter_k != k) {
+        char *buf = realloc(ev->iter_tokbuf, k);
+
+        if (!buf) {
+            close(fd);
+            return -ENOMEM;
+        }
+        ev->iter_tokbuf = buf;
+        ev->iter_k = k;
+    }
+    ev->iter_fd = fd;
+    ev->next_row = 0;
+    iter_worker_submit(ev);
+    return 0;
+}
+
+static void bpf_event_iter_start(struct bpf_event *ev)
+{
+    if (!ev || !ev->src->iter)
+        return;
+    if (ev->iter_closed)
+        return;
+    if (!ev->s || !ev->iter_link)
+        return;
+    if (ev->iter_timer_inited)
+        timer_cancel(&ev->iter_timer);
+    ev->iter_stopped = false;
+    bpf_event_iter_round_start(ev);
+}
+
+static void bpf_event_iter_stop(struct bpf_event *ev)
+{
+    if (!ev || !ev->src->iter)
+        return;
+    if (ev->iter_timer_inited)
+        timer_cancel(&ev->iter_timer);
+    iter_worker_cancel(ev);
+    ev->iter_stopped = true;
+    if (ev->iter_fd >= 0) {
+        close(ev->iter_fd);
+        ev->iter_fd = -1;
+    }
+}
+
+static void bpf_event_iter_timer_expire(struct timer *timer)
+{
+    struct bpf_event *ev = container_of(timer, struct bpf_event, iter_timer);
+    struct prof_dev *dev = ev->dev;
+
+    if (ev->iter_closed || ev->iter_stopped || !dev ||
+        dev->inclose || dev->state != PROF_DEV_STATE_ACTIVE)
+        return;
+    if (bpf_event_iter_round_start(ev) < 0)
+        ev->iter_stopped = true;
+}
+
+static void bpf_event_iter_start_hook(struct prof_dev_hook *hook)
+{
+    struct bpf_event *ev = container_of(hook, struct bpf_event, iter_start_hook);
+
+    bpf_event_iter_start(ev);
+}
+
+static void bpf_event_iter_stop_hook(struct prof_dev_hook *hook)
+{
+    struct bpf_event *ev = container_of(hook, struct bpf_event, iter_stop_hook);
+
+    bpf_event_iter_stop(ev);
+}
+
+static void bpf_event_iter_hook(struct bpf_event *ev)
+{
+    struct prof_dev *dev = ev->dev;
+
+    if (!dev)
+        return;
+    ev->iter_start_hook.fn = bpf_event_iter_start_hook;
+    list_add_tail(&ev->iter_start_hook.node, &dev->enable_hooks);
+    ev->iter_stop_hook.fn = bpf_event_iter_stop_hook;
+    list_add_tail(&ev->iter_stop_hook.node, &dev->disable_hooks);
+}
+
+/* ---- bpf_event ---- */
+struct bpf_event *bpf_event_new(struct bpf_event_source *src,
+                                const struct bpf_event_config *config,
+                                const struct perf_event_attr *tmpl,
+                                struct prof_dev *dev)
+{
+    const struct bpf_event_scope *scope = &config->scope;
     struct perf_event_attr attr = *tmpl;
     struct perf_cpu_map *cpus = NULL;
     struct perf_thread_map *threads = NULL;
@@ -652,6 +1176,18 @@ struct bpf_event *bpf_event_new(struct bpf_event_source *src, const struct bpf_e
     if (!ev)
         return NULL;
     ev->src = src;
+    ev->dev = dev;
+    ev->iter_period = config->period;
+    ev->iter_fd = -1;
+    ev->iter_state = ITER_READ_IDLE;
+    INIT_LIST_HEAD(&ev->iter_node);
+    INIT_LIST_HEAD(&ev->iter_start_hook.node);
+    INIT_LIST_HEAD(&ev->iter_stop_hook.node);
+    if (src->iter && ev->iter_period > 0) {
+        if (timer_init(&ev->iter_timer, 1, bpf_event_iter_timer_expire) < 0)
+            goto failed;
+        ev->iter_timer_inited = true;
+    }
     ev->scope.type = scope->type;
     if (scope->type == BPF_EVENT_SCOPE_CPU) {
         ev->scope.cpus = malloc(scope->nr_cpus * sizeof(*scope->cpus));
@@ -679,20 +1215,45 @@ struct bpf_event *bpf_event_new(struct bpf_event_source *src, const struct bpf_e
     attr.config = PERF_COUNT_SW_BPF_OUTPUT;
     attr.inherit = 0;
 
-    /*
-     * Kernel constraint: __bpf_perf_event_output() in kernel/trace/bpf_trace.c
-     * outputs to the map entry of the current cpu, and drops the event if
-     * that is empty (-ENOENT) or holds an event of another cpu (-EOPNOTSUPP),
-     * already in a43eec304259 ("bpf: introduce bpf_perf_event_output()
-     * helper"), in v4.4. So the evsel is opened per cpu, for no task, on every
-     * cpu an event may happen on: the traced ones, or all of them when tracing
-     * processes, which run anywhere. Events on other cpus are lost.
-     */
-    cpus = scope->type == BPF_EVENT_SCOPE_CPU ? perf_cpu_map__new_array(scope->nr_cpus, scope->cpus) :
-                                                perf_cpu_map__new(NULL);
-    threads = perf_thread_map__new_dummy();
-    if (!cpus || !threads)
-        goto failed;
+    if (src->iter) {
+        /*
+         * Kernel constraint: __bpf_perf_event_output() in
+         * kernel/trace/bpf_trace.c checks event->oncpu == smp_processor_id(),
+         * since d79313303181 ("bpf, trace: fetch current cpu only once"), in
+         * v4.8. A per-task event's oncpu is set by event_sched_in() only
+         * while its task runs, and the iter program runs in the context of
+         * the thread calling read(). So the evsel is bound to the module's
+         * iterator reader thread (cpu == -1, tid == reader tid), and the
+         * map's single entry must use flags 0 (index 0), not
+         * BPF_F_CURRENT_CPU.
+         */
+        if (iter_worker_ensure() < 0)
+            goto failed;
+        attr.watermark = 0;
+        attr.wakeup_events = 1;
+        cpus = perf_cpu_map__dummy_new();
+        threads = perf_thread_map__new_dummy();
+        if (!cpus || !threads)
+            goto failed;
+        perf_thread_map__set_pid(threads, 0, iter_worker.tid);
+    } else {
+        /*
+         * Kernel constraint: __bpf_perf_event_output() in
+         * kernel/trace/bpf_trace.c outputs to the map entry of the current
+         * cpu, and drops the event if that is empty (-ENOENT) or holds an
+         * event of another cpu (-EOPNOTSUPP), already in a43eec304259 ("bpf:
+         * introduce bpf_perf_event_output() helper"), in v4.4. So the evsel
+         * is opened per cpu, for no task, on every cpu an event may happen
+         * on: the traced ones, or all of them when tracing processes, which
+         * run anywhere. Events on other cpus are lost.
+         */
+        cpus = scope->type == BPF_EVENT_SCOPE_CPU ?
+               perf_cpu_map__new_array(scope->nr_cpus, scope->cpus) :
+               perf_cpu_map__new(NULL);
+        threads = perf_thread_map__new_dummy();
+        if (!cpus || !threads)
+            goto failed;
+    }
     ev->evsel = perf_evsel__new(&attr);
     if (!ev->evsel)
         goto failed;
@@ -703,6 +1264,8 @@ struct bpf_event *bpf_event_new(struct bpf_event_source *src, const struct bpf_e
     return ev;
 
 failed:
+    if (ev->iter_timer_inited)
+        timer_destroy(&ev->iter_timer);
     perf_cpu_map__put(cpus);
     perf_thread_map__put(threads);
     free((int *)ev->scope.cpus);
@@ -719,6 +1282,47 @@ struct perf_evsel *bpf_event_evsel(struct bpf_event *ev)
 static int quiet_print(enum libbpf_print_level level, const char *format, va_list args)
 {
     return 0;
+}
+
+static void insn_print(void *private_data, const char *fmt, ...)
+{
+    va_list args;
+
+    va_start(args, fmt);
+    vfprintf(stderr, fmt, args);
+    va_end(args);
+}
+
+/*
+ * For debugging a failed load: the instructions of every program of @obj as
+ * they are handed to the kernel, after the filter replaced the placeholder
+ * and libbpf appended and relocated the subprograms.
+ */
+static void bpf_event_dump_progs(struct bpf_object *obj)
+{
+    const struct bpf_insn_cbs cbs = {
+        .cb_print = insn_print,
+    };
+    struct bpf_program *prog;
+
+    bpf_object__for_each_program(prog, obj) {
+        const struct bpf_insn *insns = bpf_program__insns(prog);
+        size_t nr = bpf_program__insn_cnt(prog), i;
+        bool double_insn = false;
+
+        if (!nr)
+            continue;
+        fprintf(stderr, "bpf: program '%s', %zu insns:\n", bpf_program__name(prog), nr);
+        for (i = 0; i < nr; i++) {
+            if (double_insn) {
+                double_insn = false;
+                continue;
+            }
+            double_insn = insns[i].code == (BPF_LD | BPF_IMM | BPF_DW);
+            fprintf(stderr, "  %3zu: ", i);
+            print_bpf_insn(&cbs, &insns[i], true);
+        }
+    }
 }
 
 enum {
@@ -774,6 +1378,8 @@ static int bpf_event_load(struct bpf_event *ev, const char *filter, bool quiet, 
         if (!quiet || verbose)
             fprintf(stderr, "bpf:%s: failed to load the BPF object, may need a newer kernel or kernel BTF\n",
                     src->name);
+        if (verbose)
+            bpf_event_dump_progs(src->skel->obj(ev->s));
         goto failed;
     }
     if (old)
@@ -802,6 +1408,28 @@ static int bpf_event_bind_outputs(struct bpf_event *ev)
 {
     struct bpf_map *map = ev->src->skel->perf_events(ev->s);
     struct perf_evsel_fd *pos;
+
+    if (ev->src->iter) {
+        u32 key = 0;
+        int fd;
+
+        /* The single map entry: the per-task evsel of the reader thread. */
+        pos = perf_evsel__next_fd(ev->evsel, NULL);
+        if (!pos)
+            return -EINVAL;
+        fd = perf_evsel__fd(ev->evsel, perf_evsel_fd__cpu(pos),
+                            perf_evsel_fd__tid(pos));
+        if (fd < 0)
+            return -EINVAL;
+        if (bpf_map__update_elem(map, &key, sizeof(key), &fd, sizeof(fd), 0)) {
+            int err = -errno;
+
+            fprintf(stderr, "bpf:%s: failed to bind the output: %s\n",
+                    ev->src->name, strerror(-err));
+            return err;
+        }
+        return 0;
+    }
 
     perf_evsel__for_each_fd(ev->evsel, pos) {
         int cpu = perf_evsel_fd__cpu(pos);
@@ -842,8 +1470,11 @@ int bpf_event_start(struct bpf_event *ev, const char *filter, int flags, int ver
 
     err = bpf_event_bind_outputs(ev);
     if (!err) {
-        err = src->skel->attach(ev->s);
-        if (err)
+        if (src->iter)
+            err = bpf_event_attach_iter(ev);
+        else
+            err = src->skel->attach(ev->s);
+        if (err && !src->iter)
             fprintf(stderr, "bpf:%s: failed to attach: %s\n", src->name, strerror(-err));
     }
     if (err) {
@@ -851,12 +1482,139 @@ int bpf_event_start(struct bpf_event *ev, const char *filter, int flags, int ver
         ev->s = NULL;
         return err < 0 ? err : -EINVAL;
     }
+    if (src->iter)
+        bpf_event_iter_hook(ev);
     return ret;
 }
 
 void *bpf_event_skel(struct bpf_event *ev)
 {
     return ev->s;
+}
+
+/*
+ * The JITed functions of @prog, named as /proc/kallsyms names them:
+ * bpf_prog_<tag>_<name> for the main program, and bpf_prog_<tag>_<func> for
+ * each subprogram (BPF-to-BPF calls: what expr_filter() is compiled into).
+ *
+ * Kernel constraint: the JITed image is not visible to libbpf, whose
+ * bpf_program__fd() gives a fd only; its addresses come from
+ * bpf_prog_get_info_by_fd() (BPF_OBJ_GET_INFO_BY_FD), whose jited_ksyms,
+ * jited_func_lens and prog_tags are the same values bpf_prog_ksym_set_addr()
+ * and bpf_prog_ksym_set_name() in kernel/bpf/core.c put into the ksym tree
+ * behind /proc/kallsyms. Since dbecd7388476 ("bpf: get kernel symbol addresses
+ * via syscall"), in v4.18; per-subprogram tags since c872bdb38feb ("bpf:
+ * include sub program tags in bpf_prog_info"), in v5.0. The addresses are
+ * zeroed, and not copied at all, unless the caller may read raw kernel
+ * pointers (bpf_dump_raw_ok(), CAP_SYSLOG and kptr_restrict); then nothing
+ * is registered.
+ */
+static void prog_ksyms(struct bpf_event_source *src, struct bpf_program *prog,
+                       bpf_event_ksym_fn fn, void *priv)
+{
+    struct bpf_prog_info info;
+    struct bpf_func_info *finfo = NULL;
+    unsigned char (*tags)[BPF_TAG_SIZE] = NULL;
+    __u64 *ksyms = NULL, *lens = NULL;
+    __u32 len, n, nfinfo = 0, ntags = 0;
+    const char *prog_name = bpf_program__name(prog);
+    char name[256];
+    int fd, i;
+
+    fd = bpf_program__fd(prog);
+    if (fd < 0)
+        return;
+
+    memset(&info, 0, sizeof(info));
+    len = sizeof(info);
+    if (bpf_prog_get_info_by_fd(fd, &info, &len) < 0 || !info.nr_jited_ksyms)
+        return;
+    n = info.nr_jited_ksyms;
+
+    ksyms = calloc(n, sizeof(*ksyms));
+    lens = calloc(n, sizeof(*lens));
+    finfo = calloc(n, sizeof(*finfo));
+    tags = calloc(n, sizeof(*tags));
+    if (!ksyms || !lens || !finfo || !tags)
+        goto out;
+
+    memset(&info, 0, sizeof(info));
+    info.nr_jited_ksyms = n;
+    info.jited_ksyms = (__u64)(unsigned long)ksyms;
+    info.nr_jited_func_lens = n;
+    info.jited_func_lens = (__u64)(unsigned long)lens;
+    info.func_info_rec_size = sizeof(*finfo);
+    info.nr_func_info = n;
+    info.func_info = (__u64)(unsigned long)finfo;
+    info.nr_prog_tags = n;
+    info.prog_tags = (__u64)(unsigned long)tags;
+    len = sizeof(info);
+    if (bpf_prog_get_info_by_fd(fd, &info, &len) < 0)
+        goto out;
+    nfinfo = info.nr_func_info < n ? info.nr_func_info : n;
+    ntags = info.nr_prog_tags < n ? info.nr_prog_tags : n;
+
+    for (i = 0; i < n; i++) {
+        const char *fname = NULL;
+        char *p = name;
+
+        if (!ksyms[i] || !lens[i])
+            continue;
+        p += sprintf(p, "bpf_prog_");
+        if (i < ntags) {
+            int j;
+            for (j = 0; j < BPF_TAG_SIZE; j++)
+                p += sprintf(p, "%02x", tags[i][j]);
+        } else {
+            /* no per-function tag: the main program's, the same for all */
+            int j;
+            for (j = 0; j < BPF_TAG_SIZE; j++)
+                p += sprintf(p, "%02x", info.tag[j]);
+        }
+        if (i < nfinfo && finfo[i].type_id) {
+            const struct btf_type *t = btf__type_by_id(src->btf, finfo[i].type_id);
+            if (t)
+                fname = btf__name_by_offset(src->btf, t->name_off);
+        }
+        if (!fname || !fname[0])
+            fname = prog_name;
+        sprintf(p, "_%s", fname);
+        fn(priv, ksyms[i], lens[i], name);
+    }
+
+out:
+    free(ksyms);
+    free(lens);
+    free(finfo);
+    free(tags);
+}
+
+void bpf_event_ksyms(struct bpf_event *ev, bpf_event_ksym_fn fn, void *priv)
+{
+    struct bpf_program *prog;
+    struct bpf_object *obj;
+
+    if (!ev || !ev->s)
+        return;
+    obj = ev->src->skel->obj(ev->s);
+    bpf_object__for_each_program(prog, obj)
+        prog_ksyms(ev->src, prog, fn, priv);
+}
+
+void bpf_event_print_row(struct bpf_event *ev, const void *data, int size)
+{
+    struct bpf_event_source *src;
+
+    if (!ev || source_parse(ev->src) < 0) {
+        printf("\n");
+        return;
+    }
+    src = ev->src;
+    if (src->ops && src->ops->print_row) {
+        src->ops->print_row(data, size, ev->next_row++);
+        return;
+    }
+    bpf_event_source_print(src, data, size);
 }
 
 /*
@@ -871,11 +1629,29 @@ void bpf_event_free(struct bpf_event *ev)
 {
     if (!ev)
         return;
+    if (ev->src->iter) {
+        list_del_init(&ev->iter_start_hook.node);
+        list_del_init(&ev->iter_stop_hook.node);
+        if (ev->iter_timer_inited) {
+            timer_destroy(&ev->iter_timer);
+            ev->iter_timer_inited = false;
+        }
+        iter_worker_cancel(ev);
+        ev->iter_stopped = true;
+        if (ev->iter_fd >= 0) {
+            close(ev->iter_fd);
+            ev->iter_fd = -1;
+        }
+        if (ev->iter_link) {
+            bpf_link__destroy(ev->iter_link);
+            ev->iter_link = NULL;
+        }
+        free(ev->iter_tokbuf);
+        ev->iter_tokbuf = NULL;
+    }
     if (ev->s)
         ev->src->skel->destroy(ev->s);
     free((int *)ev->scope.cpus);
     free((int *)ev->scope.tgids);
     free(ev);
 }
-
-#endif

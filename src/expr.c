@@ -645,6 +645,8 @@ struct expr_prog *expr_compile_flags(char *expr_str, struct global_var_declare *
     } else
         goto err_return;
 
+    prog->ret_string = is_char_ptr(ty);
+
     nr_insn = e - le + 1;
 
     prog->symtab = realloc(symtab, n_syms*sizeof(*symtab));
@@ -1021,8 +1023,24 @@ void expr_dump(struct expr_prog *prog)
 #define BPF_NR_SLOTS   (BPF_SLOT_LAST - BPF_SLOT_FIRST + 1)
 
 /* Upper bound on emitted instructions per VM instruction: the comparison ops
- * expand to 3, a sign-extending load to 3 on kernels without MEMSX. */
+ * expand to 4, a sign-extending load to 3 on kernels without MEMSX. The buffer
+ * also grows dynamically in emit() for unrolled string comparisons. */
 #define BPF_INSN_PER_OP 8
+
+enum bpf_val_kind {
+    BPF_VAL_REG = 0,    /* runtime value in BPF_ACC or a slot register */
+    BPF_VAL_IMM,        /* compile-time scalar constant, also in register */
+    BPF_VAL_STR_LIT,    /* compile-time string literal in prog->str, deferred */
+    BPF_VAL_EVENT_PTR,  /* runtime event pointer in register, known off/bound */
+};
+
+struct bpf_val {
+    enum bpf_val_kind kind;
+    long imm;           /* BPF_VAL_IMM */
+    const char *str;    /* BPF_VAL_STR_LIT */
+    int off;            /* BPF_VAL_EVENT_PTR: byte offset in event struct */
+    int bound;          /* BPF_VAL_EVENT_PTR: remaining bytes of the field */
+};
 
 struct bpf_emit {
     struct bpf_insn *insn;
@@ -1034,6 +1052,12 @@ struct bpf_emit {
     /* Whether the target kernel has the cpu v4 instructions -- resolved once
      * per translation, in expr_to_bpf(). */
     bool cpu_v4;
+    /* Compile-time value metadata for BPF_ACC and each pushed stack slot. */
+    struct bpf_val acc;
+    struct bpf_val slots[BPF_NR_SLOTS];
+    /* Jump targets in the VM instruction stream: control-flow merge points
+     * discard compile-time pointer metadata held in acc. */
+    unsigned char *is_target;
     /* Map from VM instruction index to emitted instruction index, so that
      * jump targets can be resolved once everything has been emitted. */
     int *pc_map;
@@ -1046,14 +1070,22 @@ struct bpf_emit {
     int nr_fixup;
 };
 
+static void emit_fail(struct bpf_emit *e, const char *err);
+
 static void emit(struct bpf_emit *e, struct bpf_insn insn)
 {
     if (e->failed)
         return;
     if (e->nr_insn >= e->max_insn) {
-        e->failed = 1;
-        e->err = "instruction buffer overflow";
-        return;
+        int new_max = e->max_insn ? e->max_insn * 2 : 64;
+        struct bpf_insn *buf = realloc(e->insn, new_max * sizeof(*buf));
+
+        if (!buf) {
+            emit_fail(e, "out of memory");
+            return;
+        }
+        e->insn = buf;
+        e->max_insn = new_max;
     }
     e->insn[e->nr_insn++] = insn;
 }
@@ -1176,12 +1208,321 @@ static void emit_cmp(struct bpf_emit *e, int op, int lhs)
     emit(e, BPF_MOV64_IMM(BPF_ACC, 1));
 }
 
+/* Byte size of the declared global at `addr', or 0 if not a field start. */
+static int field_bound(struct expr_prog *prog, long addr)
+{
+    int i;
+
+    for (i = 0; i < prog->nr_syms; i++) {
+        struct symbol_table *sym = &prog->symtab[i];
+        int elem_size, size;
+
+        if (sym->token != Id || sym->class != Glo || sym->value != addr)
+            continue;
+        elem_size = 1 << (sym->type & 0x3);
+        size = sym->nr_elm * elem_size;
+        if (size > 0)
+            return size;
+    }
+    return 0;
+}
+
+/*
+ * Unrolled comparison of a runtime event string against a string literal `lit'
+ * over `n' bytes.
+ *
+ * For == / != (`is_glob == false'), `n == strlen(lit) + 1' includes the
+ * trailing NUL. Because `lit[0..n-2]' are all non-zero and `lit[n-1] == '\0'',
+ * comparing exactly those `n' bytes is identical to strcmp(): any earlier NUL
+ * in the event string disagrees with a non-zero byte of `lit', and bytes past
+ * `n - 1' (which may hold stale data after BPF_CORE_READ_STR_INTO) are never
+ * read.
+ *
+ * For ~ (`is_glob == true'), each '?' in `lit[0..n-1]' requires a non-zero
+ * byte (matching any single character) and every other byte is compared
+ * literally; trailing '*' simply omits the NUL check by setting `n' to the
+ * prefix length. Since every checked byte before the optional NUL requires a
+ * non-zero byte in the event string, an earlier NUL still fails before stale
+ * trailing bytes can match.
+ *
+ * When the event offset `base_off' is known, each contiguous literal run picks
+ * the largest naturally aligned chunk width in {8, 4, 2, 1} that fits in the
+ * remaining bytes of the run: this aligns up to 8 bytes, runs 8-byte loads
+ * across the body, and steps down through 4/2/1 for the tail. An unknown
+ * offset (`base_off < 0') falls back to single-byte loads, which are aligned
+ * on every architecture.
+ */
+static void emit_str_lit_cmp(struct bpf_emit *e, int ptr_reg, bool ptr_in_acc,
+                             int base_off, const char *lit, int n,
+                             bool is_eq, bool is_glob)
+{
+    bool have_tmp = (e->depth + 1) < BPF_NR_SLOTS;
+    int tmp_reg = have_tmp ? BPF_SLOT_FIRST + e->depth + 1 : -1;
+    int match = is_eq ? 1 : 0;
+    int mismatch = is_eq ? 0 : 1;
+    int *patches;
+    int nr_patches = 0;
+    int pos, mismatch_at, i;
+
+    patches = malloc(n * sizeof(*patches));
+    if (!patches) {
+        emit_fail(e, "out of memory");
+        return;
+    }
+
+    if (ptr_in_acc)
+        emit(e, BPF_MOV64_REG(ptr_reg, BPF_ACC));
+
+    for (pos = 0; pos < n && !e->failed; ) {
+        int run_end = n;
+        int rem, sz;
+
+        if (is_glob) {
+            if (lit[pos] == '?') {
+                emit(e, BPF_LDX_MEM(BPF_B, BPF_ACC, ptr_reg, pos));
+                emit(e, BPF_JMP_IMM(BPF_JEQ, BPF_ACC, 0, 0));
+                if (!e->failed)
+                    patches[nr_patches++] = e->nr_insn - 1;
+                pos++;
+                continue;
+            }
+            for (run_end = pos + 1; run_end < n && lit[run_end] != '?'; run_end++)
+                ;
+        }
+        rem = run_end - pos;
+
+        if (base_off < 0)
+            sz = 1;
+        else if (have_tmp && rem >= 8 && ((base_off + pos) & 7) == 0)
+            sz = 8;
+        else if (rem >= 4 && ((base_off + pos) & 3) == 0)
+            sz = 4;
+        else if (rem >= 2 && ((base_off + pos) & 1) == 0)
+            sz = 2;
+        else
+            sz = 1;
+
+        if (sz == 4 && !have_tmp) {
+            /* BPF_JMP_IMM sign-extends its 32-bit immediate to 64 bits, while
+             * BPF_LDX_MEM(BPF_W) zero-extends; if bit 31 is set we would need
+             * tmp_reg for ld_imm64, so step down to 2-byte loads instead. */
+            __u32 v;
+
+            memcpy(&v, lit + pos, 4);
+            if ((__s32)v < 0)
+                sz = 2;
+        }
+
+        switch (sz) {
+            case 8: {
+                __u64 v;
+
+                memcpy(&v, lit + pos, 8);
+                emit(e, BPF_LDX_MEM(BPF_DW, BPF_ACC, ptr_reg, pos));
+                emit_imm64(e, tmp_reg, (long)v);
+                emit(e, BPF_JMP_REG(BPF_JNE, BPF_ACC, tmp_reg, 0));
+                break;
+            }
+            case 4: {
+                __u32 v;
+
+                memcpy(&v, lit + pos, 4);
+                emit(e, BPF_LDX_MEM(BPF_W, BPF_ACC, ptr_reg, pos));
+                if ((__s32)v >= 0) {
+                    emit(e, BPF_JMP_IMM(BPF_JNE, BPF_ACC, (__s32)v, 0));
+                } else {
+                    emit_imm64(e, tmp_reg, (long)(__u64)v);
+                    emit(e, BPF_JMP_REG(BPF_JNE, BPF_ACC, tmp_reg, 0));
+                }
+                break;
+            }
+            case 2: {
+                __u16 v;
+
+                memcpy(&v, lit + pos, 2);
+                emit(e, BPF_LDX_MEM(BPF_H, BPF_ACC, ptr_reg, pos));
+                emit(e, BPF_JMP_IMM(BPF_JNE, BPF_ACC, v, 0));
+                break;
+            }
+            default:
+                emit(e, BPF_LDX_MEM(BPF_B, BPF_ACC, ptr_reg, pos));
+                emit(e, BPF_JMP_IMM(BPF_JNE, BPF_ACC, (unsigned char)lit[pos], 0));
+                break;
+        }
+
+        if (!e->failed)
+            patches[nr_patches++] = e->nr_insn - 1;
+        pos += sz;
+    }
+
+    emit(e, BPF_MOV64_IMM(BPF_ACC, match));
+    emit(e, BPF_JMP_A(1));
+    mismatch_at = e->nr_insn;
+    emit(e, BPF_MOV64_IMM(BPF_ACC, mismatch));
+
+    if (!e->failed) {
+        for (i = 0; i < nr_patches; i++) {
+            int off = mismatch_at - patches[i] - 1;
+
+            if (off < -32768 || off > 32767) {
+                emit_fail(e, "jump offset out of range");
+                break;
+            }
+            e->insn[patches[i]].off = off;
+        }
+    }
+    free(patches);
+}
+
+static void emit_streq(struct bpf_emit *e, struct expr_prog *prog,
+                       struct bpf_val lhs_val, int lhs_reg,
+                       struct bpf_val rhs_val, bool is_eq)
+{
+    bool lhs_lit = lhs_val.kind == BPF_VAL_STR_LIT;
+    bool rhs_lit = rhs_val.kind == BPF_VAL_STR_LIT;
+    const char *lit;
+    struct bpf_val ptr_val;
+    size_t len;
+    int base_off = -1;
+    int n;
+
+    if (lhs_lit && rhs_lit) {
+        emit(e, BPF_MOV64_IMM(BPF_ACC,
+                              (strcmp(lhs_val.str, rhs_val.str) == 0) == is_eq));
+        return;
+    }
+
+    if (!lhs_lit && !rhs_lit) {
+        emit_fail(e, "comparing two runtime strings is not supported by the BPF backend");
+        return;
+    }
+
+    lit = lhs_lit ? lhs_val.str : rhs_val.str;
+    ptr_val = lhs_lit ? rhs_val : lhs_val;
+    len = strlen(lit);
+
+    if (ptr_val.kind == BPF_VAL_IMM) {
+        emit_fail(e, "string comparison requires an event pointer");
+        return;
+    }
+    if (ptr_val.kind == BPF_VAL_EVENT_PTR) {
+        if (len >= (size_t)ptr_val.bound) {
+            emit_fail(e, "string literal is not shorter than the field");
+            return;
+        }
+        base_off = ptr_val.off;
+    } else {
+        /*
+         * BPF_VAL_REG: runtime pointer whose compile-time offset/bound was
+         * lost, e.g. `(cond ? prev_comm : next_comm) == "perf"' (control-flow
+         * merge) or `(comm + (i & 3)) == "perf"' (variable pointer offset).
+         * With alignment unknown, leave base_off = -1 for 1-byte loads (aligned
+         * on all architectures); the BPF verifier still enforces map-value
+         * memory bounds, though not individual struct field bounds.
+         */
+        if (len >= (size_t)prog->datalen) {
+            emit_fail(e, "string literal is not shorter than the event");
+            return;
+        }
+    }
+    if (len >= 32767) {
+        emit_fail(e, "string comparison too long");
+        return;
+    }
+    n = (int)len + 1;
+    if (ptr_val.kind == BPF_VAL_EVENT_PTR &&
+        ptr_val.off + n > prog->datalen) {
+        emit_fail(e, "string comparison extends past the end of the event");
+        return;
+    }
+    emit_str_lit_cmp(e, lhs_reg, lhs_lit, base_off, lit, n, is_eq, false);
+}
+
+static void emit_strmatch(struct bpf_emit *e, struct expr_prog *prog,
+                          struct bpf_val lhs_val, int lhs_reg,
+                          struct bpf_val rhs_val)
+{
+    const char *pat, *p;
+    bool has_star = false;
+    size_t prefix_len = 0, n;
+    int base_off = -1;
+
+    if (rhs_val.kind != BPF_VAL_STR_LIT) {
+        emit_fail(e, "~ requires a string literal pattern in the BPF backend");
+        return;
+    }
+    if (lhs_val.kind == BPF_VAL_STR_LIT) {
+        emit(e, BPF_MOV64_IMM(BPF_ACC, wildcard_match(lhs_val.str, rhs_val.str)));
+        return;
+    }
+    if (lhs_val.kind == BPF_VAL_IMM) {
+        emit_fail(e, "string comparison requires an event pointer");
+        return;
+    }
+
+    pat = rhs_val.str;
+    for (p = pat; *p; p++) {
+        if (*p == '[') {
+            emit_fail(e, "character class in ~ is not supported by the BPF backend");
+            return;
+        }
+        if (*p == '*') {
+            if (!has_star) {
+                prefix_len = (size_t)(p - pat);
+                has_star = true;
+            }
+        } else if (has_star) {
+            emit_fail(e, "~ only supports trailing * wildcards in the BPF backend");
+            return;
+        }
+    }
+    if (!has_star)
+        prefix_len = (size_t)(p - pat);
+
+    n = has_star ? prefix_len : prefix_len + 1;
+    if (lhs_val.kind == BPF_VAL_EVENT_PTR) {
+        if (n > (size_t)lhs_val.bound) {
+            emit_fail(e, "pattern exceeds field length");
+            return;
+        }
+        base_off = lhs_val.off;
+    } else {
+        /*
+         * BPF_VAL_REG: runtime pointer whose compile-time offset/bound was
+         * lost, e.g. `(cond ? prev_comm : next_comm) ~ "perf*"' (control-flow
+         * merge) or `(comm + (i & 3)) ~ "perf*"' (variable pointer offset).
+         * With alignment unknown, leave base_off = -1 for 1-byte loads (aligned
+         * on all architectures); the BPF verifier still enforces map-value
+         * memory bounds, though not individual struct field bounds.
+         */
+        if (n > (size_t)prog->datalen) {
+            emit_fail(e, "pattern exceeds event length");
+            return;
+        }
+    }
+    if (n > 32767) {
+        emit_fail(e, "string comparison too long");
+        return;
+    }
+    if (lhs_val.kind == BPF_VAL_EVENT_PTR &&
+        lhs_val.off + (int)n > prog->datalen) {
+        emit_fail(e, "string comparison extends past the end of the event");
+        return;
+    }
+    if (n == 0) {
+        emit(e, BPF_MOV64_IMM(BPF_ACC, 1));
+        return;
+    }
+    emit_str_lit_cmp(e, lhs_reg, false, base_off, pat, (int)n, true, true);
+}
+
 /*
  * Translate the program. Returns a malloc'd instruction array, or NULL on
  * failure (with a diagnostic printed).
  */
 struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
 {
+    static const char bpf_err_str_lit_ctx[] = "string literals are only supported in ==, != and ~ comparisons";
     struct bpf_emit e = { .cpu_v4 = bpf_have_cpu_v4() };
     long *pc, *insn_end;
     long *base;
@@ -1195,14 +1536,30 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
 
     e.max_insn = prog->nr_insn * BPF_INSN_PER_OP + 8;
     e.insn = calloc(e.max_insn, sizeof(*e.insn));
+    e.is_target = calloc(prog->nr_insn + 1, sizeof(*e.is_target));
     e.pc_map = calloc(prog->nr_insn + 1, sizeof(*e.pc_map));
     e.fixup_at = calloc(prog->nr_insn + 1, sizeof(*e.fixup_at));
     e.fixup_to = calloc(prog->nr_insn + 1, sizeof(*e.fixup_to));
-    if (!e.insn || !e.pc_map || !e.fixup_at || !e.fixup_to)
+    if (!e.insn || !e.is_target || !e.pc_map || !e.fixup_at || !e.fixup_to)
         goto out;
 
     for (i = 0; i <= prog->nr_insn; i++)
         e.pc_map[i] = -1;
+
+    /* Mark every VM jump target so control-flow merges drop compile-time
+     * pointer metadata from acc instead of carrying one branch's over. */
+    for (pc = base + 1; pc < insn_end; ) {
+        long op = *pc++;
+
+        if (op == JMP || op == BZ || op == BNZ) {
+            int t = (int)(((long *)*pc++) - base);
+
+            if (t >= 0 && t <= prog->nr_insn)
+                e.is_target[t] = 1;
+        } else if (op <= SI) {
+            pc++;
+        }
+    }
 
     /*
      * Every global the expression touches must live in the event, because the
@@ -1230,12 +1587,35 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
     while (pc < insn_end && !e.failed) {
         long op = *pc;
 
+        if (e.is_target[pc - base]) {
+            if (e.acc.kind == BPF_VAL_STR_LIT) {
+                emit_fail(&e, bpf_err_str_lit_ctx);
+                break;
+            }
+            /*
+             * Control-flow merge point: the linear scan only sees the metadata
+             * from the fall-through branch, not from incoming jumps. In e.g.
+             * `(cond ? comm + 1 : comm) == "perf"' or
+             * `(cond ? field_a : field_b) ~ "perf*"', carrying one branch's
+             * BPF_VAL_EVENT_PTR off/bound (or BPF_VAL_IMM value) across the
+             * merge would misjudge the other branch's alignment or field size.
+             * Reset to BPF_VAL_REG so downstream code treats r0 as an opaque
+             * runtime value.
+             */
+            e.acc = (struct bpf_val){ .kind = BPF_VAL_REG };
+        }
+
         e.pc_map[pc - base] = e.nr_insn;
         pc++;
 
         switch (op) {
             case IMM: {
                 long v = *pc++;
+
+                if (e.acc.kind == BPF_VAL_STR_LIT) {
+                    emit_fail(&e, bpf_err_str_lit_ctx);
+                    break;
+                }
                 /* An IMM naming a global, immediately dereferenced by LI, is
                  * a field access: fold the pair into one load off the event
                  * pointer. */
@@ -1247,32 +1627,61 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
                     e.pc_map[pc - base] = e.nr_insn;
                     pc += 2;
                     emit_load(&e, type, BPF_ACC, BPF_EVENT, off);
+                    e.acc = (struct bpf_val){ .kind = BPF_VAL_REG };
                 } else if (prog->data &&
                            v >= (long)prog->data &&
                            v < (long)prog->data + prog->datalen) {
-                    /* Address of a field, e.g. `&pid'. */
+                    /* Address of a field, e.g. `&pid' or `comm'. */
+                    int off = (int)(v - (long)prog->data);
+
                     emit(&e, BPF_MOV64_REG(BPF_ACC, BPF_EVENT));
-                    emit(&e, BPF_ALU64_IMM(BPF_ADD, BPF_ACC, (int)(v - (long)prog->data)));
+                    if (off)
+                        emit(&e, BPF_ALU64_IMM(BPF_ADD, BPF_ACC, off));
+                    e.acc = (struct bpf_val){
+                        .kind = BPF_VAL_EVENT_PTR,
+                        .off = off,
+                        .bound = field_bound(prog, v),
+                    };
                 } else if (prog->str && v >= (long)prog->str &&
                            v < (long)prog->str + prog->strsize) {
-                    emit_fail(&e, "string literals are not supported by the BPF backend");
+                    /* String literals have no kernel address: defer until
+                     * consumed by STREQ/STRNE/MATCH, and reject any other use. */
+                    e.acc = (struct bpf_val){
+                        .kind = BPF_VAL_STR_LIT,
+                        .str = (const char *)v,
+                    };
                 } else {
                     emit_imm64(&e, BPF_ACC, v);
+                    e.acc = (struct bpf_val){
+                        .kind = BPF_VAL_IMM,
+                        .imm = v,
+                    };
                 }
                 break;
             }
             case LI: {
+                if (e.acc.kind == BPF_VAL_STR_LIT) {
+                    emit_fail(&e, bpf_err_str_lit_ctx);
+                    break;
+                }
                 /* A dereference that was not folded above: the address is in
                  * the accumulator. Sign-extends just like the folded case,
                  * which matters for e.g. `*(char *)&field'. */
                 emit_load(&e, *pc++, BPF_ACC, BPF_ACC, 0);
+                e.acc = (struct bpf_val){ .kind = BPF_VAL_REG };
                 break;
             }
             case PSH:
-                emit(&e, BPF_MOV64_REG(slot_reg(&e, e.depth), BPF_ACC));
-                e.depth++;
-                if (e.depth > BPF_NR_SLOTS)
+                if (e.depth >= BPF_NR_SLOTS) {
                     emit_fail(&e, "expression too deeply nested for register allocation");
+                    break;
+                }
+                e.slots[e.depth] = e.acc;
+                if (e.acc.kind == BPF_VAL_STR_LIT)
+                    e.acc = (struct bpf_val){ .kind = BPF_VAL_REG };
+                else
+                    emit(&e, BPF_MOV64_REG(slot_reg(&e, e.depth), BPF_ACC));
+                e.depth++;
                 break;
 
             case BZ:
@@ -1280,6 +1689,10 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
                 long target = *pc++;
                 int at = e.nr_insn;
 
+                if (e.acc.kind == BPF_VAL_STR_LIT) {
+                    emit_fail(&e, bpf_err_str_lit_ctx);
+                    break;
+                }
                 emit(&e, BPF_JMP_IMM(op == BZ ? BPF_JEQ : BPF_JNE, BPF_ACC, 0, 0));
                 if (!e.failed) {
                     e.fixup_at[e.nr_fixup] = at;
@@ -1292,6 +1705,10 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
                 long target = *pc++;
                 int at = e.nr_insn;
 
+                if (e.acc.kind == BPF_VAL_STR_LIT) {
+                    emit_fail(&e, bpf_err_str_lit_ctx);
+                    break;
+                }
                 emit(&e, BPF_JMP_A(0));
                 if (!e.failed) {
                     e.fixup_at[e.nr_fixup] = at;
@@ -1302,6 +1719,10 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
             }
 
             case EXIT:
+                if (e.acc.kind == BPF_VAL_STR_LIT) {
+                    emit_fail(&e, bpf_err_str_lit_ctx);
+                    break;
+                }
                 emit(&e, BPF_EXIT_INSN());
                 break;
 
@@ -1313,12 +1734,21 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
             case EQ: case NE:
             case LT: case GT: case LE: case GE:
             case LTu: case GTu: case LEu: case GEu: {
+                struct bpf_val lhs_val, rhs_val;
+
                 if (e.depth <= 0) {
                     emit_fail(&e, "stack underflow");
                     break;
                 }
                 e.depth--;
                 lhs = slot_reg(&e, e.depth);
+                lhs_val = e.slots[e.depth];
+                rhs_val = e.acc;
+                if (lhs_val.kind == BPF_VAL_STR_LIT || rhs_val.kind == BPF_VAL_STR_LIT) {
+                    emit_fail(&e, bpf_err_str_lit_ctx);
+                    break;
+                }
+                e.acc = (struct bpf_val){ .kind = BPF_VAL_REG };
 
                 switch (op) {
                     /* Arithmetic and bitwise: a = lhs <op> a. Operands are
@@ -1330,7 +1760,16 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
                     case SHL:  emit(&e, BPF_ALU64_REG(BPF_LSH, lhs, BPF_ACC)); goto commit;
                     case SHR:  emit(&e, BPF_ALU64_REG(BPF_RSH, lhs, BPF_ACC)); goto commit;
                     case SAR:  emit(&e, BPF_ALU64_REG(BPF_ARSH, lhs, BPF_ACC)); goto commit;
-                    case ADD:  emit(&e, BPF_ALU64_REG(BPF_ADD, lhs, BPF_ACC)); goto commit;
+                    case ADD:
+                        emit(&e, BPF_ALU64_REG(BPF_ADD, lhs, BPF_ACC));
+                        if (lhs_val.kind == BPF_VAL_EVENT_PTR &&
+                            rhs_val.kind == BPF_VAL_IMM &&
+                            rhs_val.imm >= 0 && rhs_val.imm < lhs_val.bound) {
+                            e.acc.kind = BPF_VAL_EVENT_PTR;
+                            e.acc.off = lhs_val.off + (int)rhs_val.imm;
+                            e.acc.bound = lhs_val.bound - (int)rhs_val.imm;
+                        }
+                        goto commit;
                     case SUB:  emit(&e, BPF_ALU64_REG(BPF_SUB, lhs, BPF_ACC)); goto commit;
                     case MUL:  emit(&e, BPF_ALU64_REG(BPF_MUL, lhs, BPF_ACC)); goto commit;
                     case DIVu: emit(&e, BPF_ALU64_REG(BPF_DIV, lhs, BPF_ACC)); goto commit;
@@ -1380,6 +1819,27 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
                 break;
             }
 
+            case STREQ:
+            case STRNE:
+            case MATCH: {
+                struct bpf_val lhs_val, rhs_val;
+
+                if (e.depth <= 0) {
+                    emit_fail(&e, "stack underflow");
+                    break;
+                }
+                e.depth--;
+                lhs = slot_reg(&e, e.depth);
+                lhs_val = e.slots[e.depth];
+                rhs_val = e.acc;
+                e.acc = (struct bpf_val){ .kind = BPF_VAL_REG };
+                if (op == MATCH)
+                    emit_strmatch(&e, prog, lhs_val, lhs, rhs_val);
+                else
+                    emit_streq(&e, prog, lhs_val, lhs, rhs_val, op == STREQ);
+                break;
+            }
+
             /*
              * Store to an event field: `*sp++ = a', so the slot holds the
              * destination address (an `IMM addr' that was not folded into a
@@ -1412,27 +1872,40 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
                     break;
                 }
                 e.depth--;
+                if (e.slots[e.depth].kind == BPF_VAL_STR_LIT ||
+                    e.acc.kind == BPF_VAL_STR_LIT) {
+                    emit_fail(&e, bpf_err_str_lit_ctx);
+                    break;
+                }
                 /* The slot holds a complete address, hence offset 0. The
                  * accumulator keeps the stored value, so an assignment still
                  * evaluates to it. */
                 emit(&e, BPF_STX_MEM(sz, slot_reg(&e, e.depth), BPF_ACC, 0));
+                e.acc = (struct bpf_val){ .kind = BPF_VAL_REG };
                 break;
             }
 
             case NTHL:
+                if (e.acc.kind == BPF_VAL_STR_LIT) {
+                    emit_fail(&e, bpf_err_str_lit_ctx);
+                    break;
+                }
                 emit(&e, BPF_ENDIAN(BPF_TO_BE, BPF_ACC, 32));
+                e.acc = (struct bpf_val){ .kind = BPF_VAL_REG };
                 break;
             case NTHS:
+                if (e.acc.kind == BPF_VAL_STR_LIT) {
+                    emit_fail(&e, bpf_err_str_lit_ctx);
+                    break;
+                }
                 emit(&e, BPF_ENDIAN(BPF_TO_BE, BPF_ACC, 16));
+                e.acc = (struct bpf_val){ .kind = BPF_VAL_REG };
                 break;
 
             case PRTF:      emit_fail(&e, "printf() is not supported by the BPF backend"); break;
             case KSYM:      emit_fail(&e, "ksymbol() is not supported by the BPF backend"); break;
             case COMM:      emit_fail(&e, "comm_get() is not supported by the BPF backend"); break;
             case STRNCMP:   emit_fail(&e, "strncmp() is not supported by the BPF backend"); break;
-            case MATCH:     emit_fail(&e, "~ is not supported by the BPF backend"); break;
-            case STREQ:
-            case STRNE:     emit_fail(&e, "string comparison is not supported by the BPF backend"); break;
             case SYSCALL:   emit_fail(&e, "syscall_name() is not supported by the BPF backend"); break;
             case KVMEXIT:   emit_fail(&e, "exit_reason_str() is not supported by the BPF backend"); break;
             case SYSTEM:    emit_fail(&e, "system() is not supported by the BPF backend"); break;
@@ -1455,10 +1928,14 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
              * and, handled above by failing with a specific message rather
              * than silently: ADJ (function calls), and every builtin that
              * returns or inspects a string -- PRTF, KSYM, COMM, STRNCMP,
-             * MATCH, STREQ, STRNE, SYSCALL, KVMEXIT, SYSTEM. Those need
-             * either userspace state (a symbol table, a pid->comm cache) or
-             * unbounded loops, neither of which exists here. DIV and MOD are
-             * handled, but fail on kernels below 6.6.
+             * SYSCALL, KVMEXIT, SYSTEM. Those need either userspace state
+             * (a symbol table, a pid->comm cache) or unbounded loops, neither
+             * of which exists here. STREQ and STRNE are unrolled against a
+             * string literal (shorter than the field); MATCH (~) is unrolled
+             * for literal patterns using '?' and trailing '*'; two runtime
+             * strings or general globs (non-trailing '*', '[...]') fall back
+             * to userspace. DIV and MOD are handled, but fail on kernels
+             * below 6.6.
              */
             default:
                 emit_fail(&e, "unsupported instruction");
@@ -1475,7 +1952,7 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
     for (i = 0; i < e.nr_fixup; i++) {
         struct bpf_insn *ins = &e.insn[e.fixup_at[i]];
         int target_pc = e.fixup_to[i];
-        int target;
+        int target, off;
 
         if (target_pc < 0 || target_pc > prog->nr_insn ||
             e.pc_map[target_pc] < 0) {
@@ -1484,7 +1961,12 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
         }
         target = e.pc_map[target_pc];
         /* BPF jump offsets are relative to the next instruction. */
-        ins->off = target - e.fixup_at[i] - 1;
+        off = target - e.fixup_at[i] - 1;
+        if (off < -32768 || off > 32767) {
+            emit_fail(&e, "jump offset out of range");
+            goto out;
+        }
+        ins->off = off;
     }
 
     /* The placeholder is 2 instructions long, and libbpf relocates BTF
@@ -1493,6 +1975,7 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
     while (e.nr_insn < 2)
         emit(&e, BPF_EXIT_INSN());
 
+    free(e.is_target);
     free(e.pc_map);
     free(e.fixup_at);
     free(e.fixup_to);
@@ -1502,6 +1985,7 @@ struct bpf_insn *expr_to_bpf(struct expr_prog *prog, int *nr_insn)
 out:
     if (e.err)
         fprintf(stderr, "expr: cannot compile to BPF: %s\n", e.err);
+    free(e.is_target);
     free(e.pc_map);
     free(e.fixup_at);
     free(e.fixup_to);

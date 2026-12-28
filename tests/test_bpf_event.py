@@ -4,6 +4,7 @@ import grp
 import os
 import platform
 import pwd
+import re
 import shutil
 import subprocess
 import tempfile
@@ -51,8 +52,10 @@ def test_list():
     for std, line in PerfProf(['list']).run(3, False):
         if std == PerfProf.STDOUT:
             found.add(line.strip())
-    assert 'bpf:kvm_exit' in found
     assert 'bpf:sched_rundelay' in found
+    assert 'bpf:iter_demo' in found
+    # bpf:kvm_exit is not built in, but it may come from an external module,
+    # so its presence is not asserted either way.
 
 def test_help():
     # help prints the description and the struct read from BTF.
@@ -117,13 +120,145 @@ def test_sched_rundelay_top(runtime, memleak_check):
     run_ok(['top', '-e', 'bpf:sched_rundelay//key=pid/comm=comm/top-by=rundelay/', '-i', '1000', '-m', '64'],
            runtime, memleak_check)
 
-def test_sched_rundelay_num_dist(runtime, memleak_check):
-    run_ok(['num-dist', '-e', 'bpf:sched_rundelay//num=rundelay/', '-i', '1000', '-m', '64'],
+def test_sched_rundelay_agg(runtime, memleak_check):
+    run_ok(['agg', '-e', 'bpf:sched_rundelay//num=rundelay/groupby=comm/orderby=p99/', '-i', '1000', '-m', '64'],
            runtime, memleak_check)
 
 def test_sched_rundelay_multi_trace(runtime, memleak_check):
     run_ok(['multi-trace', '-e', 'sched:sched_wakeup', '-e', 'bpf:sched_rundelay//key=pid/', '-k', 'pid', '--order',
             '-i', '1000', '-m', '64'], runtime, memleak_check)
+
+
+#
+# BPF iterator sources: bpf:iter_demo reads every task once through iter/task.
+# They need iter/task (Linux 5.8+) and kernel BTF (pytestmark above).
+#
+iter_skip = pytest.mark.skipif(kernel_release() < (5, 8), reason="iter/task needs Linux 5.8+")
+
+ITER_PAT = re.compile(r' bpf:iter_demo: tgid=(\d+) pid=(\d+) prio=(-?\d+) policy=(\d+) comm=(.*)$')
+
+def run_iter(args, runtime, memleak_check):
+    """Run a one-shot command, result_check its output, and check it exited by itself."""
+    prof = PerfProf(args)
+    lines = []
+    start = time.monotonic()
+    for std, line in prof.run(runtime, memleak_check):
+        result_check(std, line, runtime, memleak_check)
+        if std == PerfProf.STDOUT:
+            lines.append(line.rstrip('\n'))
+    elapsed = time.monotonic() - start
+    if memleak_check != "valgrind" and runtime >= 3:
+        assert elapsed < runtime, f"{args!r} did not exit by itself ({elapsed:.1f}s)"
+    assert prof.perfprof.returncode == 0, f"{args!r} exited with {prof.perfprof.returncode}"
+    return lines
+
+@iter_skip
+def test_iter_help():
+    found = []
+    for std, line in PerfProf(['trace', '-e', 'bpf:iter_demo', 'help']).run(3, False):
+        if std == PerfProf.STDOUT:
+            found.append(line)
+    out = ''.join(found)
+    assert 'desc: Demo BPF iterator over all tasks (iter/task).' in out
+    assert 'struct iter_demo_event' in out
+    assert 'field:uint32_t tgid;' in out
+    assert 'field:char comm[16];' in out
+
+@iter_skip
+def test_iter_trace(runtime, memleak_check):
+    # One scan of all tasks, then it exits by itself.
+    lines = run_iter(['trace', '-e', 'bpf:iter_demo', '-m', '64'], runtime, memleak_check)
+    events = {}
+    for line in lines:
+        m = ITER_PAT.search(line)
+        if m:
+            tgid, pid, prio, policy, comm = m.groups()
+            events[int(pid)] = (int(tgid), int(prio), int(policy), comm)
+    assert events
+    # This test process is alive during the scan; its main thread has tgid == pid.
+    me = events.get(os.getpid())
+    assert me is not None, f"pid {os.getpid()} not in the iterated tasks"
+    assert me[0] == os.getpid()
+    assert me[3]
+
+@iter_skip
+def test_iter_filter(runtime, memleak_check):
+    lines = run_iter(['trace', '-e', 'bpf:iter_demo/pid<10/', '-m', '64'], runtime, memleak_check)
+    matches = [m for m in (ITER_PAT.search(line) for line in lines) if m]
+    assert matches
+    assert all(int(m.group(2)) < 10 for m in matches)
+
+@iter_skip
+def test_iter_filter_all(runtime, memleak_check):
+    # Nothing matches: the read returns 0 at EOF and the command still exits.
+    lines = run_iter(['trace', '-e', 'bpf:iter_demo/pid==4294967290/', '-m', '64'], runtime, memleak_check)
+    assert not [m for m in (ITER_PAT.search(line) for line in lines) if m]
+
+@iter_skip
+def test_iter_order(runtime, memleak_check):
+    lines = run_iter(['trace', '-e', 'bpf:iter_demo', '--order', '-m', '64'], runtime, memleak_check)
+    assert any(ITER_PAT.search(line) for line in lines)
+
+@iter_skip
+def test_iter_with_tracepoint(runtime, memleak_check):
+    # The iter source reaches EOF and only its evsel is removed; the device
+    # stays open for sched_switch until -N ends the command.
+    loop = DeadLoop(lambda: time.sleep(0.001))
+    try:
+        lines = run_iter(['trace', '-e', 'bpf:iter_demo,sched:sched_switch', '--order',
+                          '-N', '1000', '-m', '64'], runtime, memleak_check)
+    finally:
+        loop.stop()
+    iter_idx = [i for i, line in enumerate(lines) if ' bpf:iter_demo: ' in line]
+    sched_idx = [i for i, line in enumerate(lines) if ' sched:sched_switch: ' in line]
+    assert iter_idx and sched_idx
+    # Ordered by time: sched_switch events still arrive after iter EOF.
+    assert max(iter_idx) < max(sched_idx)
+
+@iter_skip
+def test_iter_two_sources(runtime, memleak_check):
+    # Two instances scan independently and both are removed before the device exits.
+    lines = run_iter(['trace', '-e', 'bpf:iter_demo,bpf:iter_demo', '-m', '64'], runtime, memleak_check)
+    seen = {}
+    for line in lines:
+        m = ITER_PAT.search(line)
+        if m:
+            pid = int(m.group(2))
+            seen[pid] = seen.get(pid, 0) + 1
+    assert seen.get(os.getpid()) == 2
+
+@iter_skip
+def test_iter_period_zero(runtime, memleak_check):
+    # period=0 is a one-shot source, like the default.
+    lines = run_iter(['trace', '-e', 'bpf:iter_demo//period=0/', '-m', '64'], runtime, memleak_check)
+    assert any(ITER_PAT.search(line) for line in lines)
+
+@iter_skip
+@pytest.mark.parametrize('period', ['1', '100ms', '1s'])
+def test_iter_period(period, runtime, memleak_check):
+    # A periodic source scans again after each period. Filter to this process
+    # so each round emits one event, then -N ends it after a few rounds.
+    lines = run_iter(['trace', '-e', f'bpf:iter_demo/pid=={os.getpid()}//period={period}/',
+                      '-N', '2', '-m', '64'], runtime, memleak_check)
+    hits = [line for line in lines if ITER_PAT.search(line)]
+    assert len(hits) >= 2
+
+def test_iter_period_syntax():
+    expect_error(['trace', '-e', 'bpf:iter_demo//period=/', '-m', '64'],
+                 'Syntax error: period= needs a time value')
+    expect_error(['trace', '-e', 'bpf:iter_demo//period=10x/', '-m', '64'],
+                 'Syntax error: invalid period value: 10x')
+
+def test_iter_period_only_iter():
+    expect_error(['trace', '-e', 'sched:sched_switch//period=10ms/', '-N', '1'],
+                 'period= is only supported by BPF iterator events')
+
+def test_iter_old_kernel():
+    # Without iter/task the load fails with a hint, not just the verifier log.
+    if kernel_release() >= (5, 8) and PerfProf.btf_exists():
+        pytest.skip("iter/task is available on this kernel")
+    expect_error(['trace', '-e', 'bpf:iter_demo', '-m', '64'],
+                 'may need a newer kernel or kernel BTF')
 
 
 #
@@ -139,6 +274,94 @@ def test_filter_fields(runtime, memleak_check):
 
 def test_filter_comm(runtime, memleak_check):
     run_ok(['trace', '-e', 'bpf:sched_rundelay/comm[0]==\'p\'/', '-m', '64'], runtime, memleak_check)
+
+def run_kernel_filter(expr, runtime, memleak_check):
+    """Run a bpf:sched_rundelay filter and assert it stayed in the kernel."""
+    prof = PerfProf(['trace', '-e', f'bpf:sched_rundelay/{expr}/', '-m', '64'])
+    comms = []
+    for std, line in prof.run(runtime, memleak_check):
+        result_check(std, line, runtime, memleak_check)
+        if std == PerfProf.STDOUT:
+            assert 'in userspace' not in line, f"unexpected userspace fallback: {line}"
+            m = re.search(r' comm=(\S+)$', line)
+            if m:
+                comms.append(m.group(1))
+    return comms
+
+def test_filter_comm_eq(runtime, memleak_check):
+    # Aligned 8+2 byte comparison (len 9, + NUL = 10 bytes at offset 32).
+    comms = run_kernel_filter('comm == "perf-prof"', runtime, memleak_check)
+    assert all(c == 'perf-prof' for c in comms)
+
+def test_filter_comm_ne(runtime, memleak_check):
+    comms = run_kernel_filter('comm != "perf-prof"', runtime, memleak_check)
+    assert all(c != 'perf-prof' for c in comms)
+
+def test_filter_comm_eq_reversed(runtime, memleak_check):
+    comms = run_kernel_filter('"perf-prof" == comm', runtime, memleak_check)
+    assert all(c == 'perf-prof' for c in comms)
+
+def test_filter_comm_eq_unaligned(runtime, memleak_check):
+    # Unaligned offset (32 + 1 = 33) steps through 1/2/4/2 aligned loads.
+    comms = run_kernel_filter('comm + 1 == "erf-prof"', runtime, memleak_check)
+    assert all(c == 'perf-prof' for c in comms)
+
+def test_filter_comm_eq_edge_lengths(runtime, memleak_check):
+    # Empty (1B), 4-byte (u32), 8-byte (u64), and max 15-char (u64+u64) literals.
+    run_kernel_filter('comm == "" || comm == "abc" || comm == "systemd" || comm == "123456789012345"',
+                      runtime, memleak_check)
+
+def test_filter_comm_eq_ternary(runtime, memleak_check):
+    # Merged pointer has unknown alignment and falls back to byte loads in BPF.
+    comms = run_kernel_filter('(pid > 0 ? comm : comm) == "perf-prof"', runtime, memleak_check)
+    assert all(c == 'perf-prof' for c in comms)
+
+def test_filter_comm_too_long_userspace():
+    # Literal length == field size (16) cannot match a NUL-terminated comm[16]
+    # without reading past the field, so the BPF backend refuses it and falls
+    # back to userspace.
+    expect_error(['trace', '-e', 'bpf:sched_rundelay/comm=="1234567890123456"/', '-N', '1'],
+                 'in userspace', stderr=False)
+
+def test_filter_comm_two_fields_userspace():
+    # Comparing two runtime strings falls back to userspace, like ftrace filter.
+    expect_error(['trace', '-e', 'bpf:sched_rundelay/comm==comm/', '-N', '1'],
+                 'in userspace', stderr=False)
+    expect_error(['trace', '-e', 'bpf:sched_rundelay/comm!=comm/', '-N', '1'],
+                 'in userspace', stderr=False)
+
+def test_filter_comm_match_star(runtime, memleak_check):
+    # Trailing '*' prefix match: single aligned u32 load for "perf*".
+    comms = run_kernel_filter('comm ~ "perf*"', runtime, memleak_check)
+    assert all(c.startswith('perf') for c in comms)
+
+def test_filter_comm_match_qmark(runtime, memleak_check):
+    # '?' matches one non-NUL byte and checks trailing NUL.
+    comms = run_kernel_filter('comm ~ "perf-pro?"', runtime, memleak_check)
+    assert all(len(c) == 9 and c.startswith('perf-pro') for c in comms)
+    comms = run_kernel_filter('comm ~ "p?rf-prof"', runtime, memleak_check)
+    assert all(len(c) == 9 and c[0] == 'p' and c[2:] == 'rf-prof' for c in comms)
+
+def test_filter_comm_match_qmark_star(runtime, memleak_check):
+    # Combined '?' and trailing '*', plus wildcard-only and empty patterns.
+    comms = run_kernel_filter('comm ~ "perf-pro?*"', runtime, memleak_check)
+    assert all(len(c) >= 9 and c.startswith('perf-pro') for c in comms)
+    run_kernel_filter('comm ~ "*"', runtime, memleak_check)
+    run_kernel_filter('comm ~ "" || comm ~ "1234567890123456*" || comm ~ "12345678901234?"',
+                      runtime, memleak_check)
+
+def test_filter_comm_match_negated(runtime, memleak_check):
+    comms = run_kernel_filter('!(comm ~ "perf*")', runtime, memleak_check)
+    assert all(not c.startswith('perf') for c in comms)
+
+def test_filter_comm_match_userspace():
+    # Non-trailing '*', character classes '[...]', non-literal patterns and
+    # patterns exceeding the field size fall back to userspace.
+    for expr in ['comm~"*prof"', 'comm~"p*f"', 'comm~"perf*?"',
+                 'comm~"perf[0-9]"', 'comm~comm', '"perf"~comm',
+                 'comm~"12345678901234567*"', 'comm~"123456789012345?"']:
+        expect_error(['trace', '-e', f'bpf:sched_rundelay/{expr}/', '-N', '1'],
+                     'in userspace', stderr=False)
 
 def test_filter_userspace():
     # Signed division needs a 6.6+ kernel; below that the event is restarted
@@ -157,19 +380,6 @@ def test_filter_sample_glo():
 
 
 #
-# bpf:kvm_exit as an event source: starts without VMs, no events.
-#
-def test_kvm_exit(runtime, memleak_check):
-    run_ok(['trace', '-e', 'bpf:kvm_exit', '-m', '64'], runtime, memleak_check)
-
-def test_kvm_exit_filter(runtime, memleak_check):
-    run_ok(['trace', '-e', 'bpf:kvm_exit/exit_reason==12/', '-C', '0', '-m', '64'], runtime, memleak_check)
-
-def test_kvm_exit_pid(runtime, memleak_check):
-    run_ok(['trace', '-e', 'bpf:kvm_exit', '-p', '1', '-m', '64'], runtime, memleak_check)
-
-
-#
 # What BPF events do not support is rejected at startup.
 #
 def test_reject_push():
@@ -182,9 +392,8 @@ def test_reject_counting():
     expect_error(['stat', '-e', 'bpf:sched_rundelay', '-N', '1'], 'can only be sampled')
 
 def test_reject_processes():
-    # Both sources take one process at most.
+    # A source takes one process at most.
     expect_error(['trace', '-e', 'bpf:sched_rundelay', '-p', '1,2', '-N', '1'], 'cannot trace these processes')
-    expect_error(['trace', '-e', 'bpf:kvm_exit', '-p', '1,2', '-N', '1'], 'cannot trace these processes')
 
 
 #
@@ -336,6 +545,15 @@ def test_module_install(modules, monkeypatch):
         monkeypatch.setenv('PERF_PROF_BPF_EVENT_PATH', os.path.dirname(so))
         out, err = output(['list', 'bpf'])
         assert 'bpf:ext_switch' in out.split()
+        # 'make M=dir uninstall' removes it, and only it.
+        other = os.path.join(os.path.dirname(so), 'other.event.so')
+        open(other, 'w').close()
+        r = subprocess.run(['make', '-C', SRCTREE, 'M=' + good, 'uninstall', 'DESTDIR=' + top],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        assert r.returncode == 0, r.stdout
+        assert not os.path.exists(so)
+        assert os.path.exists(other)
+        assert os.path.isfile(os.path.join(good, 'ext_switch.event.so'))
     finally:
         shutil.rmtree(top)
 
@@ -401,12 +619,18 @@ def test_module_devel(monkeypatch):
         assert r.returncode == 0, r.stdout
         installed = os.path.join(top, 'usr/lib64/perf-prof/bpf-events/ext_switch.event.so')
         assert os.path.isfile(installed)
-        # clean removes the build and the copy install placed under DESTDIR.
+        # clean removes the build only, uninstall the copy install placed under
+        # DESTDIR, and neither needs the other.
         r = subprocess.run(['make', '-C', build, 'M=' + mod, 'clean', 'DESTDIR=' + top],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
         assert r.returncode == 0, r.stdout
         assert not os.path.exists(os.path.join(mod, 'ext_switch.event.so'))
+        assert os.path.isfile(installed)
+        r = subprocess.run(['make', '-C', build, 'M=' + mod, 'uninstall', 'DESTDIR=' + top],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        assert r.returncode == 0, r.stdout
         assert not os.path.exists(installed)
+        assert os.path.isdir(os.path.dirname(installed))
     finally:
         shutil.rmtree(top)
 
